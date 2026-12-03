@@ -8,6 +8,9 @@ internal static class WorkspaceCommandGroups
             config.CommandGroups.Any(g => g is null || !Guid.TryParseExact(g.Id, "N", out _) || g.TargetIds is null || g.Commands is null) ||
             config.CommandGroups.Select(g => g.Id).Distinct(StringComparer.Ordinal).Count() != config.CommandGroups.Count)
             throw new InvalidDataException("命令组身份或配置无效，原文件已保留。");
+        WorkspaceHexConfiguration.Validate(config);
+        if (config.CommandGroups.Any(group => group.CommandEntries?.Any(entry => !WorkspaceHexConfiguration.IsValid(entry)) == true))
+            throw new InvalidDataException("命令组包含无效的命令格式或 HEX 数据，原文件已保留。");
         var ids = config.CommandGroups.Select(g => g.Id).ToHashSet(StringComparer.Ordinal);
         if (config.CommandGroupLists is null ||
             config.CommandGroupLists.Any(list => list is null || !Guid.TryParseExact(list.Id, "N", out _) || string.IsNullOrWhiteSpace(list.Name)) ||

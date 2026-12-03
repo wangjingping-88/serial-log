@@ -334,6 +334,9 @@ public sealed class WorkspaceLayoutViewModel : ObservableObject
                 if (index != i) CurrentPageWindows.Move(index, i);
             }
         }
+
+        // 复用槽位时按钮参数引用不变；占位更新完后显式重新检查放大与还原条件。
+        ToggleWindowExpansionCommand.RaiseCanExecuteChanged();
     }
 
     private IReadOnlyList<SerialWindowSlotViewModel> BuildVisiblePageWindows(int pageIndex)

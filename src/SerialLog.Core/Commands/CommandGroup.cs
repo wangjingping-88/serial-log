@@ -6,4 +6,10 @@ public sealed record CommandGroup(
     IReadOnlyList<string> Commands,
     TimeSpan Delay,
     LineEnding LineEnding,
-    bool InterpretEscapes = true);
+    bool InterpretEscapes = true)
+{
+    public IReadOnlyList<CommandEntry>? CommandEntries { get; init; }
+
+    public IReadOnlyList<CommandEntry> GetCommandEntries() => CommandEntries ??
+        Commands.Select(command => new CommandEntry(CommandFormat.Text, command)).ToArray();
+}

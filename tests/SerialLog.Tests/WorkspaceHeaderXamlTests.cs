@@ -1,9 +1,14 @@
 using System.ComponentModel;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Threading;
 using System.Xml.Linq;
+using SerialLog.App.ViewModels;
+using SerialLog.Core.Collaboration;
+using SerialLog.Core.Commands;
 
 namespace SerialLog.Tests;
 
@@ -14,6 +19,57 @@ public sealed class WorkspaceHeaderXamlTests
     private static XElement ReadWindow() => XElement.Load(Path.GetFullPath(Path.Combine(
         AppContext.BaseDirectory, "../../../../../src/SerialLog.App/MainWindow.xaml")));
     private static XElement Named(XElement root, string name) => root.Descendants().Single(e => (string?)e.Attribute(Xaml + "Name") == name);
+
+    [Fact]
+    public void Moving_the_window_below_to_the_right_refreshes_the_same_expand_button()
+    {
+        InSta(() =>
+        {
+            using var left = new SerialWindowViewModel("six", "串口 6", refreshPortsOnCreate: false) { PageIndex = 1, PagePosition = 0 };
+            using var top = new SerialWindowViewModel("seven", "串口 7", refreshPortsOnCreate: false) { PageIndex = 1, PagePosition = 1 };
+            using var below = new SerialWindowViewModel("five", "串口 5", refreshPortsOnCreate: false) { PageIndex = 1, PagePosition = 4 };
+            var layout = new WorkspaceLayoutViewModel([left, top, below], _ => { }) { CurrentPageIndex = 1 };
+            var slot = layout.CurrentPageWindows.Single(item => ReferenceEquals(item.Window, top));
+            var button = new Button { CommandParameter = slot, Command = layout.ToggleWindowExpansionCommand };
+            Assert.False(button.IsEnabled);
+
+            layout.MoveSerialWindow(below.Id, 1, 2);
+            Assert.Same(slot, layout.CurrentPageWindows.Single(item => ReferenceEquals(item.Window, top)));
+            Assert.True(slot.CanExpand);
+            Assert.True(button.IsEnabled);
+
+            button.Command.Execute(button.CommandParameter);
+            Assert.True(slot.IsExpanded);
+            Assert.Equal(2, slot.GridRowSpan);
+            Assert.True(button.IsEnabled);
+            button.Command.Execute(button.CommandParameter);
+            Assert.False(slot.IsExpanded);
+
+            layout.MoveSerialWindow(below.Id, 1, 4);
+            Assert.False(slot.CanExpand);
+            Assert.False(button.IsEnabled);
+        });
+    }
+
+    [Fact]
+    public void Serial_menu_highlights_before_waiting_for_render_and_opening_the_manager()
+    {
+        var root = ReadWindow();
+        Assert.Equal("ShowPortInventory_Click", (string?)Named(root, "PortInventoryMenuButton").Attribute("Click"));
+        var style = root.Descendants(Ui + "Style").Single(element => (string?)element.Attribute(Xaml + "Key") == "TitleBarMenuAction");
+        Assert.Contains(style.Descendants(Ui + "DataTrigger"), trigger =>
+            ((string?)trigger.Attribute("Binding"))?.Contains("IsPortInventoryOpen", StringComparison.Ordinal) == true);
+
+        var path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../src/SerialLog.App/PortInventoryActions.cs"));
+        var source = File.ReadAllText(path);
+        var click = source[source.IndexOf("void ShowPortInventory_Click", StringComparison.Ordinal)..
+            source.IndexOf("private void LocatePortWindow", StringComparison.Ordinal)];
+        var highlight = click.IndexOf("SetValue(IsPortInventoryOpenPropertyKey, true)", StringComparison.Ordinal);
+        var render = click.IndexOf("Dispatcher.Yield(DispatcherPriority.Background)", StringComparison.Ordinal);
+        var open = click.IndexOf("dialog.Show()", StringComparison.Ordinal);
+        Assert.True(highlight >= 0 && highlight < render && render < open);
+        Assert.Contains("SetValue(IsPortInventoryOpenPropertyKey, false)", click[render..]);
+    }
 
     [Fact]
     public void Workspace_template_displays_live_name_instead_of_object_type()
@@ -65,7 +121,9 @@ public sealed class WorkspaceHeaderXamlTests
         Assert.Equal("1", (string?)outline.Attribute("Margin"));
         Assert.Equal("0", (string?)selector.Attribute("MinHeight"));
         Assert.Equal("True", (string?)outline.Attribute("SnapsToDevicePixels"));
-        Assert.Equal("#8D99A8", (string?)outline.Attribute("BorderBrush"));
+        var outlineStyle = outline.Element(Ui + "Border.Style")!.Element(Ui + "Style")!;
+        Assert.Contains(outlineStyle.Elements(Ui + "Setter"), setter =>
+            (string?)setter.Attribute("Property") == "BorderBrush" && (string?)setter.Attribute("Value") == "{DynamicResource InputBorderBrush}");
         Assert.NotNull(selector.Element(Ui + "ComboBox.Template"));
         Assert.Contains(selector.Descendants(Ui + "Popup"), p => (string?)p.Attribute(Xaml + "Name") == "PART_Popup");
     }
@@ -86,6 +144,124 @@ public sealed class WorkspaceHeaderXamlTests
             root.UpdateLayout();
             Assert.Same(grid, VisualTreeHelper.HitTest(root, new Point(200, 150))?.VisualHit);
         });
+    }
+
+    [Fact]
+    public void Serial_header_reuses_the_expand_slot_for_receive_format_and_keeps_expand_in_the_status_column()
+    {
+        var root = ReadWindow();
+        var selector = Named(root, "LogReceiveFormatSelector");
+        Assert.Equal("删除", (string?)selector.ElementsBeforeSelf().Last().Attribute("Content"));
+        var controls = selector.Ancestors(Ui + "Viewbox").Single();
+        Assert.Equal("0", (string?)controls.Attribute("Grid.Column"));
+        Assert.Equal(new[] { "文本", "HEX" }, selector.Elements(Ui + "ComboBoxItem").Select(option => (string?)option.Attribute("Content")));
+
+        var expand = Named(root, "LogWindowExpandButton");
+        var status = expand.Ancestors(Ui + "StackPanel").First();
+        Assert.Equal("1", (string?)status.Attribute("Grid.Column"));
+        Assert.Same(controls.Parent, status.Parent);
+        Assert.Equal("Right", (string?)expand.Attribute("HorizontalAlignment"));
+        Assert.Contains("ToggleWindowExpansionCommand", (string?)expand.Attribute("Command"));
+        Assert.Contains("AncestorType=ContentPresenter", (string?)expand.Attribute("CommandParameter"));
+        Assert.NotNull(expand.Parent!.Element(Ui + "Ellipse"));
+        Assert.Contains(status.Elements(Ui + "TextBlock"), item => (string?)item.Attribute("Text") == "{Binding LineCount}");
+    }
+
+    [Fact]
+    public void Header_receive_selector_switches_only_its_local_window_and_disables_while_flashing()
+    {
+        InSta(() =>
+        {
+            var host = LoadSerialHeaderControl("LogReceiveFormatSelector");
+            var selector = (ComboBox)host.FindName("LogReceiveFormatSelector");
+            using var local = new SerialWindowViewModel("local", "串口", refreshPortsOnCreate: false);
+            using var other = new SerialWindowViewModel("other", "另一个串口", refreshPortsOnCreate: false);
+            using var remote = SerialWindowViewModel.CreateRemote(new CollaborationClientSnapshot("other-pc", "远端", "#123456", []),
+                new("node", "远端串口", "COM7", 115200, true, 0), null);
+            host.DataContext = local;
+            LayoutHeaderControl(host);
+            Assert.Equal(Visibility.Visible, selector.Visibility);
+            Assert.True(selector.IsEnabled);
+            Assert.Equal(CommandFormat.Text, selector.SelectedValue);
+            Assert.Equal("文本", AutomationProperties.GetItemStatus(selector));
+
+            selector.SetCurrentValue(ComboBox.SelectedValueProperty, CommandFormat.Hex);
+            LayoutHeaderControl(host);
+            Assert.Equal(CommandFormat.Hex, local.ReceiveFormat);
+            Assert.Equal(CommandFormat.Text, other.ReceiveFormat);
+            Assert.Equal("HEX", AutomationProperties.GetItemStatus(selector));
+            local.ReceiveFormat = CommandFormat.Text;
+            LayoutHeaderControl(host);
+            Assert.Equal(CommandFormat.Text, selector.SelectedValue);
+
+            local.SetFirmwareBusy(true);
+            LayoutHeaderControl(host);
+            Assert.Equal(Visibility.Visible, selector.Visibility);
+            Assert.False(selector.IsEnabled);
+            local.SetFirmwareBusy(false);
+            LayoutHeaderControl(host);
+            Assert.True(selector.IsEnabled);
+
+            host.DataContext = remote;
+            LayoutHeaderControl(host);
+            Assert.Equal(Visibility.Collapsed, selector.Visibility);
+            Assert.False(selector.IsEnabled);
+        });
+    }
+
+    [Fact]
+    public void Header_expand_icon_and_accessible_name_follow_the_slot_state()
+    {
+        InSta(() =>
+        {
+            var host = LoadSerialHeaderControl("LogWindowExpandButton");
+            var button = (Button)host.FindName("LogWindowExpandButton");
+            using var first = new SerialWindowViewModel("first", "串口 A", refreshPortsOnCreate: false) { PagePosition = 0 };
+            using var next = new SerialWindowViewModel("next", "串口 B", refreshPortsOnCreate: false) { PagePosition = 1 };
+            var layout = new WorkspaceLayoutViewModel([first, next], _ => { });
+            var slot = layout.CurrentPageWindows.Single(slot => ReferenceEquals(slot.Window, first));
+            // 独立控件没有实际窗口/ContentPresenter 祖先；上面的结构测试已校验生产绑定路径。
+            button.Command = layout.ToggleWindowExpansionCommand;
+            button.CommandParameter = slot;
+            LayoutHeaderControl(host);
+            var glyph = Assert.IsType<System.Windows.Shapes.Path>(button.Content);
+            var expandGeometry = glyph.Data.ToString();
+            Assert.True(button.IsEnabled);
+            Assert.Equal("放大日志窗口", AutomationProperties.GetName(button));
+            Assert.True(SerialLog.App.MainWindow.IsInteractiveElement(glyph));
+
+            button.Command.Execute(button.CommandParameter);
+            LayoutHeaderControl(host);
+            Assert.True(slot.IsExpanded);
+            Assert.Equal("还原日志窗口", AutomationProperties.GetName(button));
+            Assert.NotEqual(expandGeometry, glyph.Data.ToString());
+
+            button.Command.Execute(button.CommandParameter);
+            LayoutHeaderControl(host);
+            Assert.False(slot.IsExpanded);
+            Assert.Equal(expandGeometry, glyph.Data.ToString());
+        });
+    }
+
+    private static Grid LoadSerialHeaderControl(string name)
+    {
+        var window = ReadWindow();
+        var appPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../src/SerialLog.App/App.xaml"));
+        var appResources = XElement.Load(appPath).Element(Ui + "Application.Resources")!;
+        var wrapper = new XElement(Ui + "Grid", new XAttribute(XNamespace.Xmlns + "x", Xaml),
+            new XAttribute(XNamespace.Xmlns + "sys", "clr-namespace:System;assembly=mscorlib"),
+            new XAttribute(XNamespace.Xmlns + "local", "clr-namespace:SerialLog.App;assembly=SerialLog.App"),
+            new XAttribute(XNamespace.Xmlns + "commands", "clr-namespace:SerialLog.Core.Commands;assembly=SerialLog.Core"),
+            new XElement(Ui + "Grid.Resources", appResources.Elements()), new XElement(Named(window, name)));
+        return (Grid)XamlReader.Parse(wrapper.ToString());
+    }
+
+    private static void LayoutHeaderControl(Grid host)
+    {
+        host.Dispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+        host.Measure(new Size(100, 36));
+        host.Arrange(new Rect(0, 0, 100, 36));
+        host.UpdateLayout();
     }
 
     [Fact]

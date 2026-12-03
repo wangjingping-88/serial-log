@@ -5,6 +5,7 @@ using System.Windows.Threading;
 using SerialLog.App.Diagnostics;
 using SerialLog.Core.Configuration;
 using SerialLog.App.Infrastructure;
+using SerialLog.Update;
 
 namespace SerialLog.App;
 
@@ -22,7 +23,9 @@ public partial class App : Application
         try
         {
             ApplicationDataPaths.MigrateLegacyWorkspaceIfNeeded();
-            WorkspaceCatalogStore.Load(ApplicationDataPaths.WorkspaceFile);
+            // 旧版更新助手在启动未确认时会把原 data 整体搬回旧程序。
+            WorkspaceCatalogStore.Load(ApplicationDataPaths.WorkspaceFile,
+                persistMigration: !UpdateStartupGuard.IsUpdateLaunch(e.Args));
         }
         catch (Exception exception)
         {

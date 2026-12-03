@@ -25,7 +25,11 @@ public static class WorkspacePackageCodec
     {
         var snapshot = JsonSerializer.Deserialize<TestWorkspaceConfig>(JsonSerializer.Serialize(source, Options), Options)!;
         SanitizeAndValidate(snapshot);
-        var json = JsonSerializer.Serialize(new WorkspacePackage { Workspace = snapshot }, Options);
+        var version = WorkspaceHexConfiguration.HasHex(snapshot.Configuration) ? 2 : 1;
+        if (version == 1) WorkspaceHexConfiguration.ProjectTextOnly(snapshot.Configuration);
+        else foreach (var group in snapshot.Configuration.CommandGroups.Where(WorkspaceHexConfiguration.HasHex))
+            group.Commands.Clear();
+        var json = JsonSerializer.Serialize(new WorkspacePackage { Version = version, Workspace = snapshot }, Options);
         CheckSize(json); return json;
     }
 
@@ -40,9 +44,11 @@ public static class WorkspacePackageCodec
                 !document.RootElement.TryGetProperty("workspace", out _))
                 throw new InvalidDataException("不是独立工作区快照。");
             var package = JsonSerializer.Deserialize<WorkspacePackage>(json, Options)!;
-            if (package.Format != "SerialLog.Workspace" || package.Version != 1 || package.Workspace is null)
+            if (package.Format != "SerialLog.Workspace" || package.Version is not (1 or 2) || package.Workspace is null)
                 throw new InvalidDataException("工作区快照格式或版本不兼容。");
             SanitizeAndValidate(package.Workspace);
+            if (package.Version == 1 && WorkspaceHexConfiguration.HasHex(package.Workspace.Configuration))
+                throw new InvalidDataException("旧版工作区快照不能包含 HEX 配置。");
             return package.Workspace;
         }
         catch (JsonException ex) { throw new InvalidDataException("工作区快照 JSON 无效。", ex); }

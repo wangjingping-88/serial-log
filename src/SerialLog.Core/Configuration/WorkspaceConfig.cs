@@ -48,6 +48,12 @@ public sealed class WorkspaceConfig
 
     public List<string> CommandHistory { get; set; } = [];
 
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<CommandEntry>? CommandHistoryEntries { get; set; }
+
+    public IReadOnlyList<CommandEntry> GetCommandHistoryEntries() => (IReadOnlyList<CommandEntry>?)CommandHistoryEntries
+        ?? CommandHistory.Select(value => new CommandEntry(CommandFormat.Text, value)).ToArray();
+
     public string? AtCommandFilePath { get; set; }
 
     public List<AtCommandSetConfig> AtCommandSets { get; set; } = [];
@@ -67,6 +73,10 @@ public sealed class WorkspaceConfig
     public List<ShortcutBindingConfig> ShortcutBindings { get; set; } = [];
     public List<RemoteWindowSubscription> Subscriptions { get; set; } = [];
     public string CommandText { get; set; } = string.Empty;
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public CommandFormat SelectedCommandFormat { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? HexCommandText { get; set; }
     public LineEnding SelectedLineEnding { get; set; } = LineEnding.CrLf;
     public string? SelectedCommandGroupName { get; set; }
     public string? SelectedCommandGroupId { get; set; }
@@ -112,6 +122,9 @@ public sealed class SerialWindowConfig
 
     public int BaudRate { get; set; } = 115200;
 
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public CommandFormat ReceiveFormat { get; set; }
+
     public int PageIndex { get; set; } = -1;
 
     public int PagePosition { get; set; } = -1;
@@ -150,6 +163,12 @@ public sealed class CommandGroupConfig
     public List<string> TargetIds { get; set; } = [];
 
     public List<string> Commands { get; set; } = [];
+
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<CommandEntry>? CommandEntries { get; set; }
+
+    public IReadOnlyList<CommandEntry> GetCommandEntries() => (IReadOnlyList<CommandEntry>?)CommandEntries
+        ?? Commands.Select(value => new CommandEntry(CommandFormat.Text, value)).ToArray();
 
     public int DelayMilliseconds { get; set; } = 500;
 

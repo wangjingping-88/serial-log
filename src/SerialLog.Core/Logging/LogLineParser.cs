@@ -25,8 +25,12 @@ public sealed class LogLineParser
 
     private readonly StringBuilder _buffer = new();
     private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
+    private bool _discardUntilLineEnd;
 
-    public IReadOnlyList<ReceivedLogLine> Append(string chunk, DateTimeOffset receivedAt)
+    public IReadOnlyList<ReceivedLogLine> Append(string chunk, DateTimeOffset receivedAt) =>
+        Append(chunk, receivedAt, int.MaxValue);
+
+    private IReadOnlyList<ReceivedLogLine> Append(string chunk, DateTimeOffset receivedAt, int maxBufferedCharacters)
     {
         if (string.IsNullOrEmpty(chunk))
         {
@@ -34,11 +38,17 @@ public sealed class LogLineParser
         }
 
         var completed = new List<ReceivedLogLine>();
+        if (_buffer.Length > maxBufferedCharacters)
+        {
+            _buffer.Clear();
+            _discardUntilLineEnd = true;
+        }
 
         foreach (var ch in chunk)
         {
             if (ch == '\r' || ch == '\n')
             {
+                _discardUntilLineEnd = false;
                 if (_buffer.Length == 0)
                 {
                     continue;
@@ -49,13 +59,27 @@ public sealed class LogLineParser
                 continue;
             }
 
-            _buffer.Append(ch);
+            if (!_discardUntilLineEnd)
+            {
+                if (_buffer.Length < maxBufferedCharacters)
+                {
+                    _buffer.Append(ch);
+                }
+                else
+                {
+                    _buffer.Clear();
+                    _discardUntilLineEnd = true;
+                }
+            }
         }
 
         return completed;
     }
 
-    public IReadOnlyList<ReceivedLogLine> Append(ReadOnlySpan<byte> chunk, DateTimeOffset receivedAt)
+    public IReadOnlyList<ReceivedLogLine> Append(ReadOnlySpan<byte> chunk, DateTimeOffset receivedAt) =>
+        Append(chunk, receivedAt, int.MaxValue);
+
+    internal IReadOnlyList<ReceivedLogLine> Append(ReadOnlySpan<byte> chunk, DateTimeOffset receivedAt, int maxBufferedCharacters)
     {
         if (chunk.Length == 0)
         {
@@ -65,18 +89,21 @@ public sealed class LogLineParser
         var charCount = _decoder.GetCharCount(chunk, flush: false);
         if (charCount == 0)
         {
+            // 即使本次还没有完整字符，也要把 UTF-8 前缀交给解码器保留。
+            _decoder.GetChars(chunk, Span<char>.Empty, flush: false);
             return [];
         }
 
         var chars = new char[charCount];
         _decoder.GetChars(chunk, chars, flush: false);
-        return Append(new string(chars), receivedAt);
+        return Append(new string(chars), receivedAt, maxBufferedCharacters);
     }
 
     public void Reset()
     {
         _buffer.Clear();
         _decoder.Reset();
+        _discardUntilLineEnd = false;
     }
 
     private static void AddCompletedLine(ICollection<ReceivedLogLine> completed, DateTimeOffset receivedAt, string? rawLine = null)

@@ -28,8 +28,14 @@ public static class CommandGroupPackageCodec
         // 经序列化深拷贝，绝不修改正在使用的配置。
         var package = JsonSerializer.Deserialize<CommandGroupPackage>(JsonSerializer.Serialize(new CommandGroupPackage
         { Groups = groups.ToList(), Lists = lists.ToList() }, Options), Options)!;
-        foreach (var group in package.Groups) group.TargetIds = [];
+        package.Version = package.Groups.Any(group => group is not null && WorkspaceHexConfiguration.HasHex(group)) ? 2 : 1;
         Validate(package);
+        foreach (var group in package.Groups)
+        {
+            group.TargetIds = [];
+            if (package.Version == 1) WorkspaceHexConfiguration.ProjectTextOnly(group);
+            else if (WorkspaceHexConfiguration.HasHex(group)) group.Commands.Clear();
+        }
         var json = JsonSerializer.Serialize(package, Options);
         CheckSize(json);
         return json;
@@ -84,7 +90,7 @@ public static class CommandGroupPackageCodec
 
     private static void Validate(CommandGroupPackage package)
     {
-        if (package.Format != "SerialLog.CommandGroups" || package.Version != 1)
+        if (package.Format != "SerialLog.CommandGroups" || package.Version is not (1 or 2))
             throw new InvalidDataException("不支持的命令组配置格式或版本。");
         if (package.Groups is null || package.Lists is null || package.Groups.Count > 2000 || package.Lists.Count > 200)
             throw new InvalidDataException("命令组或列表数量无效。");
@@ -98,6 +104,9 @@ public static class CommandGroupPackageCodec
         if (package.Groups.Any(g => g is null || !ValidId(g.Id) || !ValidName(g.Name) ||
             g.ListIds is null || g.ListIds.Any(id => !ids.Contains(id)) || g.ListIds.Distinct().Count() != g.ListIds.Count ||
             g.Commands is null || g.Commands.Count > 10000 || g.Commands.Any(c => c is null || c.Length > 65536) ||
+            g.CommandEntries is { } entries && (entries.Count > 10000 || entries.Any(entry =>
+                !WorkspaceHexConfiguration.IsValid(entry) || entry.Content.Length > 65536)) ||
+            package.Version == 1 && WorkspaceHexConfiguration.HasHex(g) ||
             g.DelayMilliseconds < 0 || g.LoopIntervalMilliseconds < 0 || g.LoopCount < 0 || !Enum.IsDefined(g.LineEnding)) ||
             package.Groups.Select(g => g.Id).Distinct().Count() != package.Groups.Count)
             throw new InvalidDataException("命令组身份、命令、执行参数或列表引用无效。");

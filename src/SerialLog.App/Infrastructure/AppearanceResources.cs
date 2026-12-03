@@ -66,12 +66,18 @@ internal static class AppearanceResources
     {
         if (sender is not Control control) return;
         ControlFeedback.Attach(control);
-        if (control.Template?.FindName("PART_Popup", control) is Popup popup && !NativePopups.TryGetValue(popup, out _))
+        if (FindPopupForNativeChrome(control) is { } popup && !NativePopups.TryGetValue(popup, out _))
         {
             NativePopups.Add(popup, new object());
             popup.Opened += NativePopupOpened;
         }
     }
+
+    // 下拉菜单用模板绘制不透明边界；Opened 后再改 HWND 的窗框会使它重新合成。
+    // 普通菜单和提示仍保留原生阴影，ComboBox 弹出列表不走这个后置装饰步骤。
+    internal static Popup? FindPopupForNativeChrome(Control control) => control is ComboBox
+        ? null
+        : control.Template?.FindName("PART_Popup", control) as Popup;
 
     private static void NativePopupOpened(object? sender, EventArgs args)
     {
@@ -135,7 +141,7 @@ internal static class AppearanceResources
                 "DisabledTextBrush" => SystemColors.GrayTextColor,
                 "PrimaryHoverBrush" or "PrimaryPressedBrush" or "PrimaryBackgroundBrush" or "PrimaryButtonHoverBrush" or "PrimaryButtonPressedBrush" => SystemColors.HighlightColor,
                 "OnAccentBrush" or "PrimaryTextBrush" => SystemColors.HighlightTextColor,
-                "AccentBrush" or "SolidAccentBrush" => SystemColors.HighlightColor,
+                "AccentBrush" or "SolidAccentBrush" or "FocusBrush" => SystemColors.HighlightColor,
                 _ => SystemColors.WindowTextColor
             };
         }

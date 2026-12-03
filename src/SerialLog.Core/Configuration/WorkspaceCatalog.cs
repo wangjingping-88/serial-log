@@ -6,7 +6,8 @@ namespace SerialLog.Core.Configuration;
 /// <summary>应用配置容器；运行状态不进入配置文件。</summary>
 public sealed class WorkspaceCatalog
 {
-    public int FormatVersion { get; set; } = 5;
+    public const int CurrentFormatVersion = 6;
+    public int FormatVersion { get; set; } = CurrentFormatVersion;
     public string CurrentWorkspaceId { get; set; } = string.Empty;
     public List<TestWorkspaceConfig> Workspaces { get; set; } = [];
 }
@@ -26,7 +27,8 @@ public static class WorkspaceCatalogStore
         Converters = { new Firmware.YmodemModeConverter(), new JsonStringEnumConverter() }
     };
 
-    public static WorkspaceCatalog Load(string path)
+    // 更新试启动期间只在内存中迁移，避免旧版自动回滚后读到新格式。
+    public static WorkspaceCatalog Load(string path, bool persistMigration = true)
     {
         if (!File.Exists(path))
         {
@@ -38,21 +40,30 @@ public static class WorkspaceCatalogStore
         using var document = JsonDocument.Parse(json);
         if (document.RootElement.TryGetProperty(nameof(WorkspaceCatalog.FormatVersion), out var version))
         {
-            if (version.GetInt32() is not (2 or 3 or 4 or 5)) throw new InvalidDataException("工作区配置格式版本不兼容，原文件已保留。");
+            if (version.GetInt32() is not (2 or 3 or 4 or 5 or WorkspaceCatalog.CurrentFormatVersion))
+                throw new InvalidDataException("工作区配置格式版本不兼容，原文件已保留。");
             var catalog = JsonSerializer.Deserialize<WorkspaceCatalog>(json, Options)
                 ?? throw new InvalidDataException("工作区配置为空，原文件已保留。");
             var previousVersion = catalog.FormatVersion;
-            var migrationRequired = previousVersion < 5;
+            var migrationRequired = previousVersion < WorkspaceCatalog.CurrentFormatVersion;
             foreach (var workspace in catalog.Workspaces ?? [])
                 if (workspace?.Configuration is { } configuration)
                     migrationRequired |= WorkspaceCommandGroups.RemoveLegacyDefaultList(configuration);
-            catalog.FormatVersion = 5;
+            catalog.FormatVersion = WorkspaceCatalog.CurrentFormatVersion;
             Validate(catalog);
             if (migrationRequired)
                 foreach (var workspace in catalog.Workspaces!)
+                {
                     workspace.Configuration.SelectedCommandGroupId ??= workspace.Configuration.CommandGroups
                         .FirstOrDefault(g => g.Name == workspace.Configuration.SelectedCommandGroupName)?.Id;
-            if (migrationRequired)
+                    if (previousVersion < WorkspaceCatalog.CurrentFormatVersion)
+                    {
+                        if (WorkspaceHexConfiguration.HasHex(workspace.Configuration))
+                            throw new InvalidDataException("旧版工作区含有不兼容的 HEX 字段，原文件已保留。");
+                        WorkspaceHexConfiguration.PromoteLegacyEntries(workspace.Configuration);
+                    }
+                }
+            if (migrationRequired && persistMigration)
             {
                 File.Copy(path, $"{path}.v{previousVersion}-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}.bak");
                 Save(path, catalog);
@@ -68,9 +79,15 @@ public static class WorkspaceCatalogStore
         var migrated = new TestWorkspaceConfig { Configuration = legacy };
         var result = new WorkspaceCatalog { CurrentWorkspaceId = migrated.Id, Workspaces = [migrated] };
         Validate(result);
-        // 先创建不可覆盖的原始备份；备份或原子替换失败时不使用默认配置覆盖原文件。
-        File.Copy(path, $"{path}.legacy-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}.bak");
-        Save(path, result);
+        if (WorkspaceHexConfiguration.HasHex(legacy))
+            throw new InvalidDataException("旧版工作区含有不兼容的 HEX 字段，原文件已保留。");
+        WorkspaceHexConfiguration.PromoteLegacyEntries(legacy);
+        if (persistMigration)
+        {
+            // 先创建不可覆盖的原始备份；备份或原子替换失败时不使用默认配置覆盖原文件。
+            File.Copy(path, $"{path}.legacy-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Guid.NewGuid():N}.bak");
+            Save(path, result);
+        }
         return result;
     }
 
@@ -127,7 +144,7 @@ public static class WorkspaceCatalogStore
 
     internal static void Validate(WorkspaceCatalog catalog)
     {
-        if (catalog.FormatVersion != 5 || catalog.Workspaces is null || catalog.Workspaces.Count == 0 ||
+        if (catalog.FormatVersion != WorkspaceCatalog.CurrentFormatVersion || catalog.Workspaces is null || catalog.Workspaces.Count == 0 ||
             catalog.Workspaces.Any(w => !Guid.TryParseExact(w.Id, "N", out _) || string.IsNullOrWhiteSpace(w.Name) || w.Configuration is null) ||
             catalog.Workspaces.Select(w => w.Id).Distinct(StringComparer.Ordinal).Count() != catalog.Workspaces.Count ||
             !catalog.Workspaces.Any(w => w.Id == catalog.CurrentWorkspaceId))

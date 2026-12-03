@@ -1,5 +1,7 @@
 using System.Collections.ObjectModel;
+using System.Xml.Linq;
 using SerialLog.App.ViewModels;
+using SerialLog.Core.Collaboration;
 using SerialLog.Core.Commands;
 
 namespace SerialLog.Tests;
@@ -287,4 +289,128 @@ public class CommandPanelViewModelTests
         Assert.Equal(0, viewModel.SingleCommandLoopIntervalMilliseconds);
         Assert.Equal(0, viewModel.SingleCommandLoopCount);
     }
+
+    [Fact]
+    public void Hex_and_text_drafts_keep_their_own_content_and_restore_text_options()
+    {
+        using var panel = new CommandPanelViewModel([], _ => { })
+        {
+            CommandText = "AT\\r\\n中文", SelectedLineEnding = LineEnding.Lf, InterpretCommandEscapes = false
+        };
+        panel.SelectedCommandFormat = CommandFormat.Hex;
+        Assert.True(panel.IsHexCommandFormat);
+        Assert.Empty(panel.CommandText);
+        panel.CommandText = "00 80\r\nFF";
+        Assert.Contains("3 字节", panel.HexInputHelp);
+        Assert.Null(panel.HexInputError);
+        panel.SelectedCommandFormat = CommandFormat.Text;
+
+        Assert.True(panel.IsTextCommandFormat);
+        Assert.Equal("AT\\r\\n中文", panel.CommandText);
+        Assert.Equal(LineEnding.Lf, panel.SelectedLineEnding);
+        Assert.False(panel.InterpretCommandEscapes);
+        Assert.Equal("00 80\r\nFF", panel.HexCommandDraft);
+    }
+
+    [Fact]
+    public void Hex_input_accepts_multiline_paste_without_changing_text_ime()
+    {
+        var path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../src/SerialLog.App/Views/CommandPanelView.xaml"));
+        XNamespace ui = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var panel = XElement.Load(path);
+        var hexInput = panel.Descendants(ui + "TextBox").Single(box => (string?)box.Attribute(x + "Name") == "SingleCommandHexInput");
+        var textInput = panel.Descendants(ui + "TextBox").Single(box => ((string?)box.Attribute("Text"))?.StartsWith("{Binding CommandText,") == true);
+        Assert.Equal("True", (string?)hexInput.Attribute("AcceptsReturn"));
+        Assert.Equal("False", (string?)hexInput.Attribute("InputMethod.IsInputMethodEnabled"));
+        Assert.Equal("True", (string?)textInput.Attribute("InputMethod.IsInputMethodEnabled"));
+        Assert.Contains(hexInput.Ancestors(), element => (string?)element.Attribute("PreviewKeyDown") == "SingleCommandInput_PreviewKeyDown");
+    }
+
+    [Fact]
+    public void Typed_history_preserves_identical_content_in_both_formats_and_keeps_hex_on_admission_to_group()
+    {
+        using var panel = new CommandPanelViewModel([], _ => { });
+        var text = new CommandEntry(CommandFormat.Text, "00 FF");
+        var hex = new CommandEntry(CommandFormat.Hex, "00 FF");
+        panel.CommandHistoryEntries.Add(text);
+        panel.CommandHistoryEntries.Add(hex);
+        panel.SelectedHistoryEntry = hex;
+        Assert.Equal(CommandFormat.Hex, panel.SelectedCommandFormat);
+        Assert.Equal("00 FF", panel.CommandText);
+        Assert.Equal("[HEX] 00 FF", panel.SelectedHistoryEntry.DisplayText);
+
+        panel.AddCommandGroupCommand.Execute(null);
+        panel.AddHistoryCommandToGroupCommand.Execute(null);
+        Assert.Equal(CommandFormat.Hex, panel.SelectedCommandGroup!.NewCommandFormat);
+        panel.AddCommandToGroupCommand.Execute(null);
+        Assert.Equal(hex, Assert.Single(panel.SelectedCommandGroup.CommandEntries));
+        panel.RemoveCommandHistoryItemCommand.Execute(text);
+        Assert.Equal(hex, Assert.Single(panel.CommandHistoryEntries));
+        Assert.Equal(hex, panel.SelectedHistoryEntry);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Hex_send_and_loop_reject_invalid_bytes_and_any_selected_remote_before_starting(bool loop)
+    {
+        var sends = 0;
+        using var remote = Remote((_, _) => { sends++; return Task.CompletedTask; });
+        using var local = new SerialWindowViewModel("local", "本地", refreshPortsOnCreate: false);
+        local.IsSelectedForSend = remote.IsSelectedForSend = true;
+        var status = string.Empty;
+        using var panel = new CommandPanelViewModel([local, remote], value => status = value)
+        { SelectedCommandFormat = CommandFormat.Hex, CommandText = "F FG" };
+
+        if (loop) panel.ToggleSingleCommandLoopCommand.Execute(null); else await panel.SendSingleCommandAsync();
+        Assert.Equal(panel.HexInputError, status);
+        Assert.Empty(panel.CommandHistoryEntries);
+        Assert.False(panel.IsSingleCommandLoopRunning);
+
+        panel.CommandText = "00 80 FF";
+        if (loop) panel.ToggleSingleCommandLoopCommand.Execute(null); else await panel.SendSingleCommandAsync();
+        Assert.Contains("远端", status);
+        Assert.Empty(panel.CommandHistoryEntries);
+        Assert.False(panel.IsSingleCommandLoopRunning);
+        Assert.Equal(0, sends);
+    }
+
+    [Fact]
+    public async Task Running_single_command_loop_keeps_text_payload_after_switching_editor_to_hex()
+    {
+        var firstSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSend = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sent = new List<string>();
+        using var remote = Remote(async (payload, token) =>
+        {
+            sent.Add(payload);
+            if (sent.Count == 1)
+            {
+                firstSend.TrySetResult();
+                await releaseSend.Task.WaitAsync(token);
+            }
+        });
+        remote.IsSelectedForSend = true;
+        using var panel = new CommandPanelViewModel([remote], _ => { })
+        {
+            CommandText = "AT\\r\\n中文", SelectedLineEnding = LineEnding.Lf,
+            SingleCommandLoopCount = 2, SingleCommandLoopIntervalMilliseconds = 0
+        };
+        panel.ToggleSingleCommandLoopCommand.Execute(null);
+        await firstSend.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        panel.SelectedCommandFormat = CommandFormat.Hex;
+        panel.CommandText = "00 80 FF";
+        panel.InterpretCommandEscapes = false;
+        panel.SelectedLineEnding = LineEnding.None;
+        releaseSend.TrySetResult();
+        await panel.SingleLoopCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(["AT\r\n中文\n", "AT\r\n中文\n"], sent);
+        Assert.Equal(new CommandEntry(CommandFormat.Text, "AT\\r\\n中文"), Assert.Single(panel.CommandHistoryEntries));
+    }
+
+    private static SerialWindowViewModel Remote(Func<string, CancellationToken, Task> send) => SerialWindowViewModel.CreateRemote(
+        new CollaborationClientSnapshot("pc", "远端", "#123456", []), new("node", "节点", "COM7", 460800, true, 0),
+        (_, payload, token) => send(payload, token));
 }

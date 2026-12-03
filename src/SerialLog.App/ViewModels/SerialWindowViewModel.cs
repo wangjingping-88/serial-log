@@ -15,7 +15,7 @@ using SerialLog.Core.Serial;
 
 namespace SerialLog.App.ViewModels;
 
-public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, IDisposable
+public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, IRawCommandTarget, IDisposable
 {
     private const int MaxBufferedLines = 5000;
     private const int MaxPendingLines = 10000;
@@ -113,7 +113,7 @@ public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, ID
         finally { _sendGate.Release(); }
     }
 
-    internal void AppendFirmwareDiagnostic(string message) => OnLinesReceived(this,
+    internal void AppendFirmwareDiagnostic(string message) => AppendLocalAndSharedLines(
         new[] { new ReceivedLogLine(_clock.Now, $"[SerialLog] [Ymodem] {message}") });
     public bool IsConnectionPending => _isConnectionAttemptPending;
     public bool WantsConnection => !_isDisposed && _shouldStayConnected;
@@ -181,6 +181,7 @@ public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, ID
         _requestPortRefresh = requestPortRefresh;
         _session = new SerialPortSession(id, _clock);
         _session.LinesReceived += OnLinesReceived;
+        _session.SharedLinesReceived += (_, lines) => SharedLinesReceived?.Invoke(this, lines);
         _session.StatusChanged += (_, status) => RunOnUi(() =>
         {
             if (!_isDisposed && !_transferred && !IsFirmwareBusy)
@@ -212,6 +213,7 @@ public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, ID
     }
 
     public event EventHandler<IReadOnlyList<ReceivedLogLine>>? LinesReceived;
+    public event EventHandler<IReadOnlyList<ReceivedLogLine>>? SharedLinesReceived;
 
     public void SetLogSessionDirectoryProvider(Func<string?>? provider)
     {
@@ -443,6 +445,22 @@ public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, ID
 
     public bool CanSendCommands => !IsFirmwareBusy && (!IsRemote || _remoteCommandSender is not null);
 
+    public bool CanSendRaw => IsLocalSerial;
+
+    public CommandFormat ReceiveFormat
+    {
+        get => _session.ReceiveFormat;
+        set
+        {
+            if (!CanChangeSerialSettings || _session.ReceiveFormat == value) return;
+            _session.ReceiveFormat = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(ReceiveFormatLabel));
+        }
+    }
+
+    public string ReceiveFormatLabel => IsRemote ? string.Empty : ReceiveFormat == CommandFormat.Hex ? "HEX" : "文本";
+
     public string RemoteWindowId => _remoteWindowId;
 
     public bool IsConnected => IsRemote ? _isRemoteOnline : _session.IsConnected;
@@ -594,6 +612,26 @@ public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, ID
         finally { _sendGate.Release(); }
     }
 
+    public async Task SendRawAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        if (IsRemote) throw new InvalidOperationException("HEX 发送仅支持本地串口。");
+        if (IsFirmwareBusy) throw new InvalidOperationException("串口正在烧录，普通发送已禁用。");
+        if (payload.IsEmpty) throw new ArgumentException("HEX 内容不能为空。", nameof(payload));
+        await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (IsFirmwareBusy) throw new InvalidOperationException("串口正在烧录，普通发送已禁用。");
+            if (_transferred) throw new InvalidOperationException("串口已转移，原窗口不可继续发送。");
+            if (_isDisposed) throw new ObjectDisposedException(nameof(SerialWindowViewModel));
+            await _session.SendRawAsync(payload, cancellationToken).ConfigureAwait(false);
+            if (ShowSentCommands)
+            {
+                OnLinesReceived(this, [new ReceivedLogLine(_clock.Now, $"[SerialLog] [发送 HEX] {HexCodec.Format(payload.Span)}")]);
+            }
+        }
+        finally { _sendGate.Release(); }
+    }
+
     public void Connect()
     {
         try
@@ -612,7 +650,7 @@ public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, ID
     {
         if (!ShowSentCommands) return;
         var content = payload.TrimEnd('\r', '\n').Replace("\r", "\\r").Replace("\n", "\\n");
-        OnLinesReceived(this, new[] { new ReceivedLogLine(_clock.Now, $"[SerialLog] [发送] {content}") });
+        AppendLocalAndSharedLines(new[] { new ReceivedLogLine(_clock.Now, $"[SerialLog] [发送] {content}") });
     }
 
     public void Connect(string? sharedLogSessionDirectory)
@@ -1000,8 +1038,10 @@ public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, ID
         LineCount = snapshot.LineCount;
         SetRemoteOnline(snapshot.IsConnected);
         OnPropertyChanged(nameof(IsRemote));
+        OnPropertyChanged(nameof(ReceiveFormatLabel));
         OnPropertyChanged(nameof(IsLocalSerial));
         OnPropertyChanged(nameof(CanSendCommands));
+        OnPropertyChanged(nameof(CanSendRaw));
         OnPropertyChanged(nameof(RemoteWindowId));
     }
 
@@ -1026,6 +1066,12 @@ public sealed class SerialWindowViewModel : ObservableObject, ICommandTarget, ID
     {
         QueueLines(lines);
         LinesReceived?.Invoke(this, lines);
+    }
+
+    private void AppendLocalAndSharedLines(IReadOnlyList<ReceivedLogLine> lines)
+    {
+        OnLinesReceived(this, lines);
+        SharedLinesReceived?.Invoke(this, lines);
     }
 
     private void QueueLines(IReadOnlyList<ReceivedLogLine> lines)

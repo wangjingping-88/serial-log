@@ -13,6 +13,7 @@ public sealed class TestWorkspaceManager : ObservableObject, IDisposable
     private readonly string _path;
     private TestWorkspaceRuntime _active = null!;
     private bool _loading = true;
+    private bool _persistenceDeferred;
     private readonly bool _startTimers;
     private readonly LocalPortMonitor? _portMonitor;
     private Task? _shutdownTask;
@@ -35,13 +36,15 @@ public sealed class TestWorkspaceManager : ObservableObject, IDisposable
         }
     }
 
-    public TestWorkspaceManager(string path, bool startTimers = true, LocalPortMonitor? portMonitor = null)
+    public TestWorkspaceManager(string path, bool startTimers = true, LocalPortMonitor? portMonitor = null,
+        bool deferPersistence = false)
     {
         _path = path;
         _startTimers = startTimers;
         _portMonitor = portMonitor;
+        _persistenceDeferred = deferPersistence;
         Workspaces.CollectionChanged += (_, _) => OnPropertyChanged(nameof(CanDeleteWorkspace));
-        var catalog = WorkspaceCatalogStore.Load(path);
+        var catalog = WorkspaceCatalogStore.Load(path, persistMigration: !deferPersistence);
         // 电脑身份在同一安装中一致，工作区身份独立。
         var pcId = catalog.Workspaces.Select(w => w.Configuration.LocalPcId).FirstOrDefault(id => !string.IsNullOrWhiteSpace(id))
             ?? Guid.NewGuid().ToString("N");
@@ -148,12 +151,20 @@ public sealed class TestWorkspaceManager : ObservableObject, IDisposable
 
     public void Save()
     {
-        if (_loading) return;
+        if (_loading || _persistenceDeferred) return;
         WorkspaceCatalogStore.Save(_path, new WorkspaceCatalog
         {
             CurrentWorkspaceId = Active.Id,
             Workspaces = Workspaces.Select(w => w.Export()).ToList()
         });
+    }
+
+    internal void EnablePersistenceAfterUpdate()
+    {
+        if (!_persistenceDeferred) return;
+        // 备份在更新已提交后进行；若迁移失败，继续阻止包括自动保存在内的写入。
+        WorkspaceCatalogStore.Load(_path);
+        _persistenceDeferred = false;
     }
 
     public string RunningTestsDescription => string.Join("\n", Workspaces.Where(w => w.ViewModel.HasRunningTests).Select(w => w.DisplayName));

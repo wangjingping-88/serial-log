@@ -119,7 +119,7 @@ public class CommandGroupListsTests
             config.Remove("CommandGroupLists"); config.Remove("SelectedCommandGroupListId"); config["CommandGroups"]![0]!.AsObject().Remove("ListIds");
             File.WriteAllText(path, json.ToJsonString()); var before = File.ReadAllBytes(path);
             var migrated = WorkspaceCatalogStore.Load(path); var result = migrated.Workspaces.Single().Configuration;
-            Assert.Equal(5, migrated.FormatVersion); Assert.Equal(group.Id, result.CommandGroups.Single().Id);
+            Assert.Equal(WorkspaceCatalog.CurrentFormatVersion, migrated.FormatVersion); Assert.Equal(group.Id, result.CommandGroups.Single().Id);
             Assert.Empty(result.CommandGroupLists); Assert.Empty(result.CommandGroups.Single().ListIds);
             Assert.Equal(group.Id, result.CommandGroupQueue.Single().GroupId);
             Assert.Equal(before, File.ReadAllBytes(Assert.Single(Directory.GetFiles(directory, "*.bak"))));

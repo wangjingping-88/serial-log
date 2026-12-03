@@ -4,6 +4,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using SerialLog.App.ViewModels;
+using SerialLog.Core.Commands;
 
 namespace SerialLog.App.Views;
 
@@ -122,16 +123,32 @@ public partial class CommandPanelView : UserControl
 
     private void CommandHistoryListBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Delete || sender is not ListBox { SelectedItem: string command })
+        if (sender is not ListBox { SelectedItem: CommandEntry command } || ViewModel is not { } viewModel)
         {
             return;
         }
 
-        if (ViewModel?.RemoveCommandHistoryItemCommand.CanExecute(command) == true)
+        if (e.Key == Key.Delete && Keyboard.Modifiers == ModifierKeys.None && viewModel.RemoveCommandHistoryItemCommand.CanExecute(command))
         {
-            ViewModel.RemoveCommandHistoryItemCommand.Execute(command);
+            viewModel.RemoveCommandHistoryItemCommand.Execute(command);
             e.Handled = true;
         }
+        else if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control && viewModel.CommandPanel.CopyHistoryCommand.CanExecute(null))
+        {
+            viewModel.CommandPanel.CopyHistoryCommand.Execute(null);
+            e.Handled = true;
+        }
+    }
+
+    private void SingleCommandInput_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.Enter || Keyboard.Modifiers != ModifierKeys.None ||
+            !SingleCommandHexInput.IsKeyboardFocusWithin || ViewModel is not { } viewModel ||
+            !viewModel.CommandPanel.IsHexCommandFormat) return;
+
+        // 普通 Enter 在 HEX 模式执行与按钮相同的校验；Shift+Enter 可编辑多行字节。
+        e.Handled = true;
+        if (!e.IsRepeat && viewModel.SendCommand.CanExecute(null)) viewModel.SendCommand.Execute(null);
     }
 
     private void ListBoxItem_PreviewMouseRightButtonDown(object sender, MouseButtonEventArgs e)

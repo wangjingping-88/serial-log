@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using SerialLog.App.Infrastructure;
 using SerialLog.Core.Commands;
 using SerialLog.Core.Configuration;
@@ -7,10 +8,61 @@ namespace SerialLog.App.ViewModels;
 
 public sealed class CommandGroupEditorViewModel : ObservableObject
 {
+    // 保留已有文本集合入口，列表和类型快照按相同索引同步。
+    private sealed class CommandCollection : ObservableCollection<string>
+    {
+        private readonly ObservableCollection<CommandEntry> _entries = [];
+        private CommandEntry? _nextEntry;
+
+        public CommandCollection() => Entries = new(_entries);
+        public ReadOnlyObservableCollection<CommandEntry> Entries { get; }
+
+        public void AddEntry(CommandEntry entry)
+        {
+            _nextEntry = entry;
+            try { Add(entry.Content); }
+            finally { _nextEntry = null; }
+        }
+
+        public void ReplaceEntry(int index, CommandEntry entry)
+        {
+            _nextEntry = entry;
+            try { this[index] = entry.Content; }
+            finally { _nextEntry = null; }
+        }
+
+        protected override void OnCollectionChanged(NotifyCollectionChangedEventArgs e)
+        {
+            var entry = _nextEntry;
+            _nextEntry = null;
+            switch (e.Action)
+            {
+                case NotifyCollectionChangedAction.Add:
+                    _entries.Insert(e.NewStartingIndex, entry ?? new(CommandFormat.Text, this[e.NewStartingIndex]));
+                    break;
+                case NotifyCollectionChangedAction.Replace:
+                    _entries[e.NewStartingIndex] = entry ?? new(CommandFormat.Text, this[e.NewStartingIndex]);
+                    break;
+                case NotifyCollectionChangedAction.Remove:
+                    _entries.RemoveAt(e.OldStartingIndex);
+                    break;
+                case NotifyCollectionChangedAction.Move:
+                    _entries.Move(e.OldStartingIndex, e.NewStartingIndex);
+                    break;
+                case NotifyCollectionChangedAction.Reset:
+                    _entries.Clear();
+                    break;
+            }
+            base.OnCollectionChanged(e);
+        }
+    }
+
+    private readonly CommandCollection _commands = new();
     private readonly HashSet<string> _initialTargetIds = [];
     private string _name = "命令组";
     public ObservableCollection<string> ListIds { get; } = [];
     private string _newCommand = string.Empty;
+    private CommandFormat _newCommandFormat;
     private int _delayMilliseconds = 500;
     private int _loopIntervalMilliseconds = 1000;
     private int _loopCount;
@@ -59,13 +111,13 @@ public sealed class CommandGroupEditorViewModel : ObservableObject
         _loopCount = config.LoopCount;
         _isInfiniteLoop = config.IsInfiniteLoop;
         _lineEnding = config.LineEnding;
-        foreach (var command in config.Commands)
-        {
-            Commands.Add(command);
-        }
+        foreach (var command in config.GetCommandEntries()) AddCommandEntry(command);
     }
 
-    public ObservableCollection<string> Commands { get; } = [];
+    public ObservableCollection<string> Commands => _commands;
+    public ReadOnlyObservableCollection<CommandEntry> CommandEntries => _commands.Entries;
+    public void AddCommandEntry(CommandEntry entry) => _commands.AddEntry(entry);
+    public void ReplaceCommandEntry(int index, CommandEntry entry) => _commands.ReplaceEntry(index, entry);
 
     public ObservableCollection<TargetSelectionViewModel> Targets { get; } = [];
 
@@ -78,8 +130,28 @@ public sealed class CommandGroupEditorViewModel : ObservableObject
     public string NewCommand
     {
         get => _newCommand;
-        set => SetProperty(ref _newCommand, value);
+        set
+        {
+            if (!SetProperty(ref _newCommand, value)) return;
+            OnPropertyChanged(nameof(NewCommandHexHelp));
+            OnPropertyChanged(nameof(NewCommandHexError));
+        }
     }
+
+    public CommandFormat NewCommandFormat
+    {
+        get => _newCommandFormat;
+        set
+        {
+            if (SetProperty(ref _newCommandFormat, value)) OnPropertyChanged(nameof(IsNewCommandHex));
+        }
+    }
+    public bool IsNewCommandHex => NewCommandFormat == CommandFormat.Hex;
+    public string NewCommandHexHelp => HexCodec.TryParse(NewCommand, out var bytes, out _)
+        ? $"{bytes.Length:N0} 字节 · 例如 00 80 FF · 不追加行尾"
+        : "0 字节 · 例如 00 80 FF 或 0080FF · 不追加行尾";
+    public string? NewCommandHexError => !string.IsNullOrWhiteSpace(NewCommand) &&
+        !HexCodec.TryParse(NewCommand, out _, out var error) ? error : null;
 
     public int DelayMilliseconds
     {
@@ -113,14 +185,18 @@ public sealed class CommandGroupEditorViewModel : ObservableObject
         return new CommandGroup(
             Name,
             Targets.Where(target => target.IsSelected).Select(target => target.TargetId).ToArray(),
-            Commands.ToArray(),
+            CommandEntries.Any(entry => entry.Format != CommandFormat.Text) ? [] : Commands.ToArray(),
             TimeSpan.FromMilliseconds(DelayMilliseconds),
             LineEnding,
-            InterpretEscapes);
+            InterpretEscapes)
+        {
+            CommandEntries = CommandEntries.ToArray()
+        };
     }
 
     public CommandGroupConfig ToConfig()
     {
+        var usesTypedEntries = CommandEntries.Any(entry => entry.Format != CommandFormat.Text);
         return new CommandGroupConfig
         {
             Id = Id,
@@ -128,7 +204,9 @@ public sealed class CommandGroupEditorViewModel : ObservableObject
             InterpretEscapes = InterpretEscapes,
             Name = Name,
             TargetIds = Targets.Where(target => target.IsSelected).Select(target => target.TargetId).ToList(),
-            Commands = Commands.ToList(),
+            // 含 HEX 时旧版本不能执行一个被隐式删掉 HEX 的部分命令组。
+            Commands = usesTypedEntries ? [] : Commands.ToList(),
+            CommandEntries = usesTypedEntries ? CommandEntries.ToList() : null,
             DelayMilliseconds = DelayMilliseconds,
             LoopIntervalMilliseconds = LoopIntervalMilliseconds,
             LoopCount = LoopCount,
@@ -150,7 +228,7 @@ public sealed class CommandGroupEditorViewModel : ObservableObject
         InterpretEscapes = config.InterpretEscapes;
         LoopIntervalMilliseconds = config.LoopIntervalMilliseconds; LoopCount = config.LoopCount;
         IsInfiniteLoop = config.IsInfiniteLoop; LineEnding = config.LineEnding;
-        Commands.Clear(); foreach (var command in config.Commands) Commands.Add(command);
+        Commands.Clear(); foreach (var command in config.GetCommandEntries()) AddCommandEntry(command);
         _initialTargetIds.Clear(); foreach (var id in config.TargetIds) _initialTargetIds.Add(id);
         Targets.Clear(); RefreshSummary();
     }

@@ -20,6 +20,42 @@ public class CommandGroupLayoutTests
     private static string Repo => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
 
     [Fact]
+    public void New_command_format_shows_text_when_no_group_is_selected_and_keeps_each_groups_choice()
+    {
+        InSta(() =>
+        {
+            var source = XElement.Load(Path.Combine(Repo, "src/SerialLog.App/Views/CommandGroupEditorView.xaml"));
+            var selector = new XElement(source.Descendants(Ui + "ComboBox")
+                .Single(node => (string?)node.Attribute(X + "Name") == "NewGroupCommandFormatSelector"));
+            var view = ParseStyled(selector);
+            using var vm = new MainViewModel(Path.Combine(Repo, "artifacts/not-saved-group-format.json"), false, configuration: new WorkspaceConfig());
+            var panel = vm.CommandPanel;
+            view.DataContext = panel;
+            Layout(view, 240, 50);
+
+            var combo = Descendants<ComboBox>(view).Single();
+            Assert.Null(panel.SelectedCommandGroup);
+            Assert.False(combo.IsEnabled);
+            Assert.Equal("文本", ((ComboBoxItem)combo.SelectedItem).Content);
+
+            panel.AddCommandGroupCommand.Execute(null);
+            var first = panel.SelectedCommandGroup!;
+            Layout(view, 240, 50);
+            Assert.True(combo.IsEnabled);
+            combo.SelectedIndex = 1;
+            combo.GetBindingExpression(ComboBox.SelectedValueProperty)!.UpdateSource();
+            Assert.True(first.IsNewCommandHex);
+
+            panel.AddCommandGroupCommand.Execute(null);
+            Layout(view, 240, 50);
+            Assert.Equal("文本", ((ComboBoxItem)combo.SelectedItem).Content);
+            panel.SelectedCommandGroup = first;
+            Layout(view, 240, 50);
+            Assert.Equal("HEX", ((ComboBoxItem)combo.SelectedItem).Content);
+        });
+    }
+
+    [Fact]
     public void Repeated_tab_switches_keep_all_local_target_rows_at_exactly_the_same_positions()
     {
         InSta(() =>
@@ -483,8 +519,8 @@ public class CommandGroupLayoutTests
             foreach (var width in new[] { 1050, 860 })
             {
                 Layout(view, width, 410);
-                var commands = Descendants<ListBox>(view).Single(list => ReferenceEquals(list.ItemsSource, draft.SelectedCommandGroup.Commands));
-                Assert.Same(draft.SelectedCommandGroup.Commands, commands.ItemsSource);
+                var commands = Descendants<ListBox>(view).Single(list => ReferenceEquals(list.ItemsSource, draft.SelectedCommandGroup.CommandEntries));
+                Assert.Same(draft.SelectedCommandGroup.CommandEntries, commands.ItemsSource);
                 Assert.Equal(new[] { "编辑", "复制命令", "删除" }, commands.ContextMenu!.Items.OfType<MenuItem>().Select(item => item.Header));
                 var inputs = Descendants<TextBox>(view).Where(t => BindingOperations.GetBinding(t, TextBox.TextProperty)?.Path.Path is "SelectedCommandGroup.Name" or "SelectedCommandGroup.NewCommand").ToArray();
                 Assert.Equal(2, inputs.Length); Assert.All(inputs, t => Assert.True(System.Windows.Input.InputMethod.GetIsInputMethodEnabled(t)));
@@ -582,12 +618,16 @@ public class CommandGroupLayoutTests
     private static Grid ParseStyled(XElement content)
     {
         foreach (var attribute in content.DescendantsAndSelf().Attributes().Where(a => a.Value.StartsWith("CommandList_", StringComparison.Ordinal)).ToArray()) attribute.Remove();
+        // 独立解析页签时没有 UserControl 的代码后置；实际窗口通过编译后的 XAML 绑定处理程序。
+        foreach (var attribute in content.DescendantsAndSelf().Attributes().Where(a =>
+            a.Name.LocalName == "PreviewKeyDown" && a.Value.StartsWith("SingleCommandInput_", StringComparison.Ordinal)).ToArray()) attribute.Remove();
         foreach (var attribute in content.DescendantsAndSelf().Attributes().Where(a =>
             (a.Name.LocalName is "Click" or "Loaded" or "SelectionChanged") && a.Value.StartsWith("GroupOrder", StringComparison.Ordinal)).ToArray()) attribute.Remove();
         var app = XElement.Load(Path.Combine(Repo, "src/SerialLog.App/App.xaml"));
         var root = new XElement(Ui + "Grid", new XAttribute(XNamespace.Xmlns + "x", X),
             new XAttribute(XNamespace.Xmlns + "sys", "clr-namespace:System;assembly=mscorlib"),
             new XAttribute(XNamespace.Xmlns + "local", "clr-namespace:SerialLog.App;assembly=SerialLog.App"),
+            new XAttribute(XNamespace.Xmlns + "commands", "clr-namespace:SerialLog.Core.Commands;assembly=SerialLog.Core"),
             new XElement(Ui + "Grid.Resources", app.Element(Ui + "Application.Resources")!.Elements()), content);
         return (Grid)XamlReader.Parse(root.ToString());
     }

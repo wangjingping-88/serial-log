@@ -9,6 +9,7 @@ using System.Windows.Media;
 using System.IO;
 using Microsoft.Win32;
 using SerialLog.App.ViewModels;
+using SerialLog.Core.Commands;
 using SerialLog.Core.Configuration;
 
 namespace SerialLog.App.Views;
@@ -43,7 +44,7 @@ public sealed class CommandGroupSettingsWindow : Window
         Editor.LoadCommandGroupLists(panel.CommandGroupLists.Select(list => list.ToConfig()), panel.SelectedCommandGroupList?.Id);
         foreach (var config in panel.CommandGroups.Select(g => g.ToConfig())) Editor.CommandGroups.Add(new(config));
         Editor.SyncCommandGroupTargets(); Editor.SelectedCommandGroup = Editor.VisibleCommandGroups.FirstOrDefault(g => g.Id == panel.SelectedCommandGroup?.Id) ?? Editor.VisibleCommandGroups.FirstOrDefault();
-        foreach (var command in panel.CommandHistory) Editor.CommandHistory.Add(command);
+        foreach (var command in panel.CommandHistoryEntries) Editor.CommandHistoryEntries.Add(command);
         var root = new DockPanel { Margin = new(16) };
         var footer = new StackPanel(); footer.Children.Add(_error);
         var actions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
@@ -55,9 +56,16 @@ public sealed class CommandGroupSettingsWindow : Window
         toolbar.Children.Add(Button("从其他工作区导入", Import));
         var imported = new ComboBox { ItemsSource = panel.ImportedAtCommands.ToArray(), MinWidth = 160, MaxWidth = 260, Margin = new(8, 0, 8, 0), ToolTip = "当前导入命令集" };
         toolbar.Children.Add(imported);
-        toolbar.Children.Add(Button("导入命令入组", () => AddCommand(imported.SelectedItem as string)));
-        var history = new ComboBox { ItemsSource = panel.CommandHistory.ToArray(), MinWidth = 160, MaxWidth = 260, Margin = new(8, 0, 8, 0), ToolTip = "发送历史" };
-        toolbar.Children.Add(history); toolbar.Children.Add(Button("历史命令入组", () => AddCommand(history.SelectedItem as string)));
+        toolbar.Children.Add(Button("导入命令入组", () =>
+        {
+            if (imported.SelectedItem is string text) AddCommand(new(CommandFormat.Text, text));
+        }));
+        var historyLabel = new FrameworkElementFactory(typeof(TextBlock));
+        historyLabel.SetBinding(TextBlock.TextProperty, new Binding(nameof(CommandEntry.DisplayText)));
+        historyLabel.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        var history = new ComboBox { ItemsSource = panel.CommandHistoryEntries.ToArray(), ItemTemplate = new DataTemplate { VisualTree = historyLabel },
+            MinWidth = 160, MaxWidth = 260, Margin = new(8, 0, 8, 0), ToolTip = "发送历史" };
+        toolbar.Children.Add(history); toolbar.Children.Add(Button("历史命令入组", () => AddCommand(history.SelectedItem as CommandEntry)));
         header.Children.Add(toolbar);
         var exchange = new WrapPanel { Margin = new(0, 0, 0, 4) };
         exchange.Children.Add(_packageScope);
@@ -98,10 +106,12 @@ public sealed class CommandGroupSettingsWindow : Window
         else if (text.StartsWith("删除", StringComparison.Ordinal)) button.SetResourceReference(StyleProperty, "DangerButton");
         button.Click += (_, _) => action(); return button;
     }
-    private void AddCommand(string? command)
+    private void AddCommand(CommandEntry? command)
     {
-        if (string.IsNullOrWhiteSpace(command) || Editor.SelectedCommandGroup is null) return;
-        Editor.SelectedCommandGroup.NewCommand = command; Editor.AddCommandToGroupCommand.Execute(null);
+        if (command is null || string.IsNullOrWhiteSpace(command.Content) || Editor.SelectedCommandGroup is not { } group) return;
+        group.NewCommandFormat = command.Format;
+        group.NewCommand = command.Content;
+        Editor.AddCommandToGroupCommand.Execute(null);
     }
     private void Import()
     {

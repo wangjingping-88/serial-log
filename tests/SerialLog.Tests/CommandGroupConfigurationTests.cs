@@ -123,7 +123,7 @@ public class CommandGroupConfigurationTests
             config.AsObject().Remove("InterpretCommandEscapes"); config["CommandGroups"]![0]!.AsObject().Remove("InterpretEscapes");
             File.WriteAllText(path, json.ToJsonString()); var original = File.ReadAllBytes(path);
             var migrated = WorkspaceCatalogStore.Load(path); var current = migrated.Workspaces.Single().Configuration;
-            Assert.Equal(5, migrated.FormatVersion);
+            Assert.Equal(WorkspaceCatalog.CurrentFormatVersion, migrated.FormatVersion);
             Assert.Equal(current.CommandGroups.Single().Id, current.SelectedCommandGroupId);
             Assert.True(current.InterpretCommandEscapes && current.CommandGroups.Single().InterpretEscapes);
             Assert.Equal(original, File.ReadAllBytes(Assert.Single(Directory.GetFiles(directory, "*.bak"))));

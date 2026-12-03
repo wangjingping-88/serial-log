@@ -337,6 +337,7 @@
         </Style>
         <Style TargetType="ComboBox">
             <Setter Property="FontWeight" Value="Normal" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
             <Setter Property="Margin" Value="4,0" />
             <Setter Property="Padding" Value="4,2" />
             <Setter Property="MinHeight" Value="28" />
@@ -358,9 +359,8 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="ComboBox">
                         <Grid SnapsToDevicePixels="True">
+                            <!-- 只画一道边框。展开期间不随按钮和弹层之间的悬停、焦点变化叠加描边。 -->
                             <Border x:Name="Chrome" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4" />
-                            <Border x:Name="HoverLayer" Margin="1" Background="{DynamicResource ControlHoverBrush}" CornerRadius="3" Opacity="0" IsHitTestVisible="False" />
-                            <Border x:Name="FocusLayer" Margin="1" BorderBrush="{DynamicResource FocusBrush}" BorderThickness="1" CornerRadius="3" Opacity="0" IsHitTestVisible="False" />
                             <Grid Margin="1">
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="18"/></Grid.ColumnDefinitions>
                                 <ToggleButton x:Name="DropDownToggle" Grid.ColumnSpan="2" Focusable="False" IsTabStop="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
@@ -380,8 +380,16 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsEditable" Value="True"><Setter Property="IsTabStop" Value="False"/><Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible"/><Setter TargetName="SelectionPresenter" Property="Visibility" Value="Hidden"/><Setter TargetName="DropDownToggle" Property="Grid.Column" Value="1"/><Setter TargetName="DropDownToggle" Property="Grid.ColumnSpan" Value="1"/></Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsDropDownOpen" Value="False" />
+                                    <Condition Property="IsMouseOver" Value="True" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource ControlHoverBrush}" />
+                            </MultiTrigger>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource FocusBrush}"/></Trigger>
                             <Trigger Property="IsDropDownOpen" Value="True"><Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource FocusBrush}"/></Trigger>
-                            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Chrome" Property="Background" Value="{DynamicResource DisabledBrush}"/><Setter Property="Foreground" Value="{DynamicResource DisabledTextBrush}"/></Trigger>
+                            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Chrome" Property="Background" Value="{DynamicResource DisabledBrush}"/><Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource BorderBrushSoft}"/><Setter Property="Foreground" Value="{DynamicResource DisabledTextBrush}"/></Trigger>
                             <Trigger Property="Validation.HasError" Value="True"><Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource DangerBrush}"/></Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -395,8 +403,8 @@
             <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
                 <Border x:Name="Chrome" Background="Transparent" Padding="{TemplateBinding Padding}"><ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}" /></Border>
                 <ControlTemplate.Triggers>
-                    <Trigger Property="IsSelected" Value="True"><Setter TargetName="Chrome" Property="Background" Value="{DynamicResource SelectionBrush}"/></Trigger>
                     <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Chrome" Property="Background" Value="{DynamicResource ControlHoverBrush}"/></Trigger>
+                    <Trigger Property="IsSelected" Value="True"><Setter TargetName="Chrome" Property="Background" Value="{DynamicResource SelectionBrush}"/></Trigger>
                     <Trigger Property="IsEnabled" Value="False"><Setter Property="Foreground" Value="{DynamicResource DisabledTextBrush}"/></Trigger>
                 </ControlTemplate.Triggers>
             </ControlTemplate></Setter.Value></Setter>
@@ -442,16 +450,26 @@
             <Setter Property="Background" Value="{DynamicResource PanelAltBrush}"/>
             <Setter Property="BorderBrush" Value="{DynamicResource InputBorderBrush}"/>
             <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="TabItem">
-                <Grid SnapsToDevicePixels="True">
+                <Grid x:Name="HeaderRoot" SnapsToDevicePixels="True">
                     <Border x:Name="Chrome" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4,4,0,0"/>
-                    <Border x:Name="HoverLayer" Background="{DynamicResource ControlHoverBrush}" Margin="1" CornerRadius="3,3,0,0" Opacity="0" IsHitTestVisible="False"/>
-                    <Border x:Name="FocusLayer" BorderBrush="{DynamicResource FocusBrush}" BorderThickness="1" Margin="1" CornerRadius="3,3,0,0" Opacity="0" IsHitTestVisible="False"/>
+                    <Rectangle x:Name="HeaderKeyboardCue" Stroke="{DynamicResource FocusBrush}" StrokeThickness="1" StrokeDashArray="1,1"
+                               Margin="2" RadiusX="2" RadiusY="2" Visibility="Collapsed" IsHitTestVisible="False"/>
                     <ContentPresenter x:Name="HeaderPresenter" ContentSource="Header" RecognizesAccessKey="True" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="6,2"/>
                     <Border x:Name="SelectionLine" Height="2" Background="{DynamicResource FocusBrush}" VerticalAlignment="Bottom" Visibility="Collapsed" IsHitTestVisible="False"/>
                 </Grid>
                 <ControlTemplate.Triggers>
+                    <!-- 页内控件及弹层的鼠标、焦点事件不应参与页签标题的外观反馈。 -->
+                    <MultiTrigger>
+                        <MultiTrigger.Conditions>
+                            <Condition SourceName="HeaderRoot" Property="IsMouseOver" Value="True"/>
+                            <Condition Property="IsSelected" Value="False"/>
+                        </MultiTrigger.Conditions>
+                        <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource ControlHoverBrush}"/>
+                    </MultiTrigger>
                     <Trigger Property="IsSelected" Value="True"><Setter Property="Margin" Value="-2,-2,-2,0"/><Setter TargetName="Chrome" Property="Background" Value="{DynamicResource AccentSoftBrush}"/><Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource FocusBrush}"/><Setter TargetName="SelectionLine" Property="Visibility" Value="Visible"/></Trigger>
+                    <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="HeaderKeyboardCue" Property="Visibility" Value="Visible"/></Trigger>
                     <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.55"/></Trigger>
                 </ControlTemplate.Triggers>
             </ControlTemplate></Setter.Value></Setter>

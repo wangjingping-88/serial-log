@@ -1,6 +1,7 @@
 <UserControl x:Class="SerialLog.App.Views.CommandGroupEditorView"
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
- xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" InputMethod.IsInputMethodEnabled="True">
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:commands="clr-namespace:SerialLog.Core.Commands;assembly=SerialLog.Core" InputMethod.IsInputMethodEnabled="True">
 <DockPanel Margin="10">
     <StackPanel DockPanel.Dock="Top" Margin="0,0,0,8">
         <WrapPanel>
@@ -255,7 +256,7 @@
     <ItemsControl.ItemTemplate><DataTemplate><CheckBox Content="{Binding List.Name}" IsChecked="{Binding IsSelected}" Margin="0,0,12,4"
         ToolTip="取消勾选只移除该分类；命令组仍可在“全部”找到。" /></DataTemplate></ItemsControl.ItemTemplate>
 </ItemsControl>
-<CheckBox Content="解析转义字符（\r、\n、\t、\\）" IsChecked="{Binding SelectedCommandGroup.InterpretEscapes}" Margin="0,10,0,0" ToolTip="真实换行及后续数据在同一次写入发送；末尾仍追加选择的换行符。" />
+<CheckBox Content="解析转义字符（\r、\n、\t、\\）" IsChecked="{Binding SelectedCommandGroup.InterpretEscapes}" Margin="0,10,0,0" ToolTip="仅对文本命令生效：真实换行及后续数据在同一次写入发送；末尾仍追加选择的换行符。" />
 <TextBlock Text="目标窗口" Margin="0,12,0,4" FontWeight="SemiBold" />
 <CheckBox Content="全选" IsChecked="{Binding IsAllCommandGroupTargetsSelected}" Margin="0,0,0,6" />
 <ItemsControl ItemsSource="{Binding SelectedCommandGroup.Targets}"><ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate></ItemsControl.ItemsPanel>
@@ -284,23 +285,68 @@
                             </Grid.RowDefinitions>
 
                             <Grid Grid.Row="0" Margin="0,0,0,8">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
-                                <TextBox Grid.Column="0"
+                                <TextBox Grid.Column="0" Height="28"
                                          InputMethod.IsInputMethodEnabled="True"
+                                         AcceptsReturn="{Binding SelectedCommandGroup.IsNewCommandHex}"
+                                         AutomationProperties.Name="加入命令组的内容"
+                                         AutomationProperties.HelpText="{Binding SelectedCommandGroup.NewCommandHexError}"
                                          Text="{Binding SelectedCommandGroup.NewCommand, UpdateSourceTrigger=PropertyChanged}"
-                                         ToolTip="编辑要加入命令组的命令" />
-                                <Button Grid.Column="1"
+                                         ToolTip="编辑要加入命令组的命令。HEX 示例：AA 01 00 FF。" />
+                                <ComboBox x:Name="NewGroupCommandFormatSelector" Grid.Column="1" Width="76" Margin="6,0,6,0"
+                                          SelectedValuePath="Tag"
+                                          SelectedValue="{Binding SelectedCommandGroup.NewCommandFormat, Mode=TwoWay, FallbackValue={x:Static commands:CommandFormat.Text}}"
+                                          AutomationProperties.Name="新命令格式" ToolTipService.ShowOnDisabled="True">
+                                    <ComboBox.Style>
+                                        <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+                                            <Setter Property="ToolTip" Value="HEX 仅适用于本地串口；按原始字节发送，不处理转义、不追加换行。" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding SelectedCommandGroup}" Value="{x:Null}">
+                                                    <Setter Property="IsEnabled" Value="False" />
+                                                    <Setter Property="ToolTip" Value="请先在左侧新建或选择命令组" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </ComboBox.Style>
+                                    <ComboBoxItem Content="文本" Tag="{x:Static commands:CommandFormat.Text}" />
+                                    <ComboBoxItem Content="HEX" Tag="{x:Static commands:CommandFormat.Hex}" />
+                                </ComboBox>
+                                <Button Grid.Column="2"
                                         Content="加入命令"
                                         Style="{StaticResource PrimaryButton}"
                                         Command="{Binding AddCommandToGroupCommand}" />
+                                <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Margin="4,3,4,0" TextWrapping="Wrap"
+                                           AutomationProperties.LiveSetting="Polite">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                            <Setter Property="Text" Value="{Binding SelectedCommandGroup.NewCommandHexError}" />
+                                            <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding SelectedCommandGroup.IsNewCommandHex}" Value="True">
+                                                    <Setter Property="Visibility" Value="Visible" />
+                                                </DataTrigger>
+                                                <DataTrigger Binding="{Binding SelectedCommandGroup.NewCommandHexError}" Value="{x:Null}">
+                                                    <Setter Property="Text" Value="{Binding SelectedCommandGroup.NewCommandHexHelp}" />
+                                                    <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
                             </Grid>
 
                             <ListBox Grid.Row="1"
                                      x:Name="CommandGroupCommandsListBox"
-                                     ItemsSource="{Binding SelectedCommandGroup.Commands}"
+                                     ItemsSource="{Binding SelectedCommandGroup.CommandEntries}"
                                      AllowDrop="True"
                                      Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                      ToolTip="双击编辑；Ctrl+C 复制完整命令；拖动调整顺序；Delete 删除"
@@ -332,7 +378,7 @@
                                 </ListBox.ItemContainerStyle>
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
-                                        <TextBlock Text="{Binding}"
+                                        <TextBlock Text="{Binding DisplayText}"
                                                    FontFamily="Consolas"
                                                    VerticalAlignment="Center"
                                                    TextTrimming="CharacterEllipsis" />

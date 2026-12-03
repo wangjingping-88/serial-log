@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
+using SerialLog.App.Diagnostics;
 using SerialLog.App.Infrastructure;
 using SerialLog.App.ViewModels;
 using SerialLog.App.Views;
@@ -47,19 +48,46 @@ public partial class MainWindow
         if (!_portMonitor.Settings.ShowNotifications) DismissPortBubble();
     }
 
-    private void ShowPortInventory_Click(object sender, RoutedEventArgs e)
+    private async void ShowPortInventory_Click(object sender, RoutedEventArgs e)
     {
-        CloseOpenTitleBarMenus();
-        if (_portInventoryWindow is { } existing) { existing.Activate(); return; }
-        var dialog = new PortInventoryWindow(_portMonitor, _workspaces, LocatePortWindow) { Owner = this };
-        _portInventoryWindow = dialog;
-        dialog.Closed += (_, _) =>
+        if (_portInventoryWindow is { } existing)
         {
+            CloseOpenTitleBarMenus();
+            existing.Activate();
+            return;
+        }
+        if (IsPortInventoryOpen || _shutdownInProgress || _shutdownCompleted) return;
+
+        // 像其他标题栏菜单一样先高亮；让主窗口完成绑定和绘制，再创建较重的管理窗口。
+        SetValue(IsPortInventoryOpenPropertyKey, true);
+        CloseOpenTitleBarMenus();
+        await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Background);
+        if (_shutdownInProgress || _shutdownCompleted || !IsVisible)
+        {
+            SetValue(IsPortInventoryOpenPropertyKey, false);
+            return;
+        }
+
+        try
+        {
+            var dialog = new PortInventoryWindow(_portMonitor, _workspaces, LocatePortWindow) { Owner = this };
+            _portInventoryWindow = dialog;
+            dialog.Closed += (_, _) =>
+            {
+                _portInventoryWindow = null;
+                SetValue(IsPortInventoryOpenPropertyKey, false);
+            };
+            dialog.Show();
+        }
+        catch (Exception exception)
+        {
+            try { _portInventoryWindow?.Close(); }
+            catch (Exception cleanup) { CrashLogWriter.Write("关闭未打开的串口管理窗口", cleanup); }
             _portInventoryWindow = null;
             SetValue(IsPortInventoryOpenPropertyKey, false);
-        };
-        dialog.Show();
-        SetValue(IsPortInventoryOpenPropertyKey, ReferenceEquals(_portInventoryWindow, dialog));
+            CrashLogWriter.Write("打开串口管理窗口", exception);
+            _viewModel.StatusText = $"无法打开串口管理：{exception.Message}";
+        }
     }
 
     private void LocatePortWindow(PortUse target)

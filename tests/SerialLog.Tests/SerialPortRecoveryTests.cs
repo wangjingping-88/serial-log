@@ -3,6 +3,9 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using SerialLog.App.ViewModels;
+using SerialLog.Core.Collaboration;
+using SerialLog.Core.Commands;
 using SerialLog.Core.Serial;
 
 namespace SerialLog.Tests;
@@ -190,6 +193,130 @@ public class SerialPortRecoveryTests
         Assert.Equal(1, stream.DisposeCount);
     }
 
+    [Fact]
+    public async Task Hex_mode_and_burn_lease_use_one_reader_and_keeps_firmware_text_and_shared_text_intact()
+    {
+        using var stream = new TestStream("");
+        using var session = Session(stream, _ => Healthy((uint)stream.Pending));
+        session.ReceiveFormat = CommandFormat.Hex;
+        var local = new List<string>();
+        var shared = new List<string>();
+        session.LinesReceived += (_, batch) => local.AddRange(batch.Select(line => line.Text));
+        session.SharedLinesReceived += (_, batch) => shared.AddRange(batch.Select(line => line.Text));
+        stream.Enqueue([0, 0x0d, 0x0a, 0x80, 0xff]);
+        Probe(session);
+        Assert.Contains("[接收 HEX] 00 0D 0A 80 FF", local);
+        Assert.Contains("[SerialLog] 串口接收已验证", shared);
+        Assert.DoesNotContain(shared, line => line.StartsWith("[接收 HEX] "));
+
+        await using (var lease = await session.AcquireBinaryLeaseAsync(default))
+        {
+            stream.Enqueue([0x43]);
+            Probe(session);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            var one = new byte[1];
+            Assert.Equal(1, await lease.ReadAsync(one, timeout.Token));
+            Assert.Equal(0x43, one[0]);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => session.SendRawAsync(one, default));
+            await lease.SetReceiveModeAsync(BinaryReceiveMode.LogOnly, default);
+            stream.Enqueue("+SYSTEM:START\r\n");
+            Probe(session);
+            Assert.Contains("+SYSTEM:START", local);
+            Assert.Contains("+SYSTEM:START", shared);
+        }
+
+        stream.Enqueue("OK\n");
+        Probe(session);
+        Assert.Equal("[接收 HEX] 4F 4B 0A", local[^1]);
+        Assert.Equal("OK", shared[^1]);
+        Assert.DoesNotContain("[接收 HEX] 43", local);
+        session.Close();
+        Assert.Equal(CommandFormat.Hex, session.ReceiveFormat);
+    }
+
+    [Fact]
+    public void Hex_display_copy_and_persisted_logs_use_the_same_bytes_across_log_batches()
+    {
+        using var folder = new TemporaryDirectory();
+        using var window = new SerialWindowViewModel("hex-log", "HEX 日志", refreshPortsOnCreate: false) { AutoSaveEnabled = true };
+        using var stream = new TestStream("");
+        var session = (SerialPortSession)typeof(SerialWindowViewModel).GetField("_session", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
+        Attach(session, stream, _ => Healthy((uint)stream.Pending));
+        var first = Path.Combine(folder.Path, "first");
+        var second = Path.Combine(folder.Path, "second");
+        window.BeginNewLogSession(first);
+        stream.Enqueue("before\n");
+        Probe(session);
+
+        window.ReceiveFormat = CommandFormat.Hex;
+        stream.Enqueue([0, 0x80, 0xff]);
+        Probe(session);
+        var hex = Assert.Single(window.Lines.Where(line => line.Line.Text.StartsWith("[接收 HEX]")));
+        Assert.EndsWith("[接收 HEX] 00 80 FF", hex.Text);
+        Assert.Equal(hex.Text, hex.CopyText);
+        window.BeginNewLogSession(second);
+        stream.Enqueue([0x0d, 0x0a]);
+        Probe(session);
+        window.BeginNewLogSession(Path.Combine(folder.Path, "closed"));
+
+        var firstLines = File.ReadAllText(Assert.Single(Directory.GetFiles(first, "*.log")));
+        Assert.Contains("before", firstLines);
+        Assert.Contains("[接收 HEX] 00 80 FF", firstLines);
+        var secondLines = File.ReadAllText(Assert.Single(Directory.GetFiles(second, "*.log")));
+        Assert.Contains("[接收 HEX] 0D 0A", secondLines);
+        Assert.DoesNotContain("[接收 HEX] 00 80 FF", secondLines);
+    }
+
+    [Fact]
+    public async Task Ordinary_raw_write_is_exact_and_echoes_only_after_success_in_the_local_log()
+    {
+        using var window = new SerialWindowViewModel("hex-tx", "HEX 发送", refreshPortsOnCreate: false);
+        var session = (SerialPortSession)typeof(SerialWindowViewModel).GetField("_session", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(window)!;
+        using var stream = new TestStream("");
+        Attach(session, stream, _ => Healthy());
+        var local = new List<string>();
+        var shared = new List<string>();
+        window.LinesReceived += (_, batch) => local.AddRange(batch.Select(line => line.Text));
+        window.SharedLinesReceived += (_, batch) => shared.AddRange(batch.Select(line => line.Text));
+        byte[] bytes = [0, 0x0d, 0x0a, 0x80, 0xff];
+        await window.SendRawAsync(bytes, default);
+        Assert.Equal(bytes, stream.Written);
+        Assert.Equal(1, stream.WriteCalls);
+        Assert.Contains("[SerialLog] [发送 HEX] 00 0D 0A 80 FF", local);
+        Assert.DoesNotContain(shared, line => line.Contains("[发送 HEX]"));
+
+        window.ShowSentCommands = false;
+        await window.SendRawAsync(new byte[] { 0x42 }, default);
+        Assert.DoesNotContain(local, line => line.EndsWith(" 42"));
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => window.SendRawAsync(bytes, cancelled.Token));
+        Assert.Equal(2, stream.WriteCalls);
+    }
+
+    [Fact]
+    public async Task Raw_write_never_routes_to_a_remote_window_or_echoes_a_failed_driver_write()
+    {
+        var routed = false;
+        using var remote = SerialWindowViewModel.CreateRemote(new CollaborationClientSnapshot("pc", "远端", "#123456", []),
+            new("node", "节点", "COM7", 460800, true, 0), (_, _, _) => { routed = true; return Task.CompletedTask; });
+        var bytes = new byte[] { 0xff };
+        Assert.False(remote.CanSendRaw);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => remote.SendRawAsync(bytes, default));
+        Assert.False(routed);
+        Assert.Empty(remote.Lines);
+
+        using var local = new SerialWindowViewModel("hex-fail", "HEX 发送失败", refreshPortsOnCreate: false);
+        var session = (SerialPortSession)typeof(SerialWindowViewModel).GetField("_session", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(local)!;
+        using var stream = new TestStream("") { FailWrite = true };
+        Attach(session, stream, _ => Healthy());
+        var lines = new List<string>();
+        local.LinesReceived += (_, batch) => lines.AddRange(batch.Select(line => line.Text));
+        await Assert.ThrowsAsync<IOException>(() => local.SendRawAsync(bytes, default));
+        Assert.Equal(1, stream.WriteCalls);
+        Assert.DoesNotContain(lines, line => line.Contains("[发送 HEX]"));
+    }
+
     private static SerialPortSession Session(TestStream stream, Func<bool, SerialNativeSnapshot> probe)
     {
         var session = new SerialPortSession("模拟窗口", receiveHealthCheckInterval: TimeSpan.FromMinutes(1));
@@ -236,6 +363,7 @@ public class SerialPortRecoveryTests
         public int MaxRead { get; init; } = int.MaxValue;
         public int ReadCalls { get; private set; }
         public void Enqueue(string data) { foreach (var b in Encoding.UTF8.GetBytes(data)) _input.Enqueue(b); }
+        public void Enqueue(ReadOnlySpan<byte> data) { foreach (var b in data) _input.Enqueue(b); }
         public override int Read(byte[] buffer, int offset, int count)
         {
             ReadCalls++;

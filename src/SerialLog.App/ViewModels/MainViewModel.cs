@@ -145,7 +145,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         Layout.PropertyChanged += ForwardLayoutPropertyChanged;
         CommandPanel.PropertyChanged += ForwardCommandPanelPropertyChanged;
         Collaboration.PropertyChanged += ForwardCollaborationPropertyChanged;
-        CommandHistory.CollectionChanged += PersistedCollectionChanged;
+        CommandPanel.CommandHistoryEntries.CollectionChanged += PersistedCollectionChanged;
         CommandGroups.CollectionChanged += PersistedCollectionChanged;
         ImportedAtCommandSets.CollectionChanged += PersistedCollectionChanged;
         _collaborationHost.ClientSnapshotReceived += CollaborationHost_ClientSnapshotReceived;
@@ -789,7 +789,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         var config = new WorkspaceConfig
         {
             LogRootDirectory = LogRootDirectory,
-            CommandText = CommandText,
+            CommandText = CommandPanel.TextCommandDraft,
+            HexCommandText = CommandPanel.HexCommandDraft.Length == 0 ? null : CommandPanel.HexCommandDraft,
+            SelectedCommandFormat = CommandPanel.SelectedCommandFormat,
             SelectedLineEnding = SelectedLineEnding,
             SelectedCommandGroupName = SelectedCommandGroup?.Name,
             SelectedCommandGroupId = SelectedCommandGroup?.Id,
@@ -816,7 +818,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             SingleCommandLoopIntervalMilliseconds = SingleCommandLoopIntervalMilliseconds,
             SingleCommandLoopCount = SingleCommandLoopCount,
             SingleCommandInfiniteLoop = SingleCommandInfiniteLoop,
-            CommandHistory = CommandHistory.ToList(),
+            CommandHistory = CommandPanel.CommandHistoryEntries.Where(entry => entry.Format == CommandFormat.Text)
+                .Select(entry => entry.Content).ToList(),
+            CommandHistoryEntries = CommandPanel.CommandHistoryEntries.ToList(),
             AtCommandSets = CommandPanel.ToAtCommandSetConfigs().ToList(),
             SelectedAtCommandSetName = CommandPanel.SelectedAtCommandSetName,
             ShortcutBindings = _shortcutBindings.Select(binding => new ShortcutBindingConfig
@@ -830,6 +834,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
                 Title = window.Title,
                 PortName = window.PortName,
                 BaudRate = window.BaudRate,
+                ReceiveFormat = window.ReceiveFormat,
                 PageIndex = window.PageIndex,
                 PagePosition = window.PagePosition,
                 OwnerPcId = window.OwnerPcId,
@@ -842,6 +847,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             CommandGroups = CommandGroups.Select(group => group.ToConfig()).ToList()
         };
 
+        foreach (var group in config.CommandGroups)
+            group.CommandEntries ??= group.GetCommandEntries().ToList();
         Collaboration.SaveToConfig(config);
         return config;
     }
@@ -1070,7 +1077,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void LoadWorkspace()
     {
         var config = _initialConfiguration ?? WorkspaceConfigStore.Load(_workspacePath);
-        CommandText = config.CommandText;
+        CommandPanel.TextCommandDraft = config.CommandText;
+        CommandPanel.HexCommandDraft = config.HexCommandText ?? string.Empty;
+        CommandPanel.SelectedCommandFormat = config.SelectedCommandFormat;
         InterpretCommandEscapes = config.InterpretCommandEscapes;
         SelectedLineEnding = config.SelectedLineEnding;
         SelectedCommandPanelTabIndex = config.SelectedCommandPanelTabIndex;
@@ -1095,9 +1104,9 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         SingleCommandInfiniteLoop = config.SingleCommandInfiniteLoop;
         _shortcutBindings.Clear();
         _shortcutBindings.AddRange(config.ShortcutBindings ?? []);
-        foreach (var history in config.CommandHistory)
+        foreach (var history in config.GetCommandHistoryEntries().Take(100))
         {
-            CommandHistory.Add(history);
+            CommandPanel.CommandHistoryEntries.Add(history);
         }
 
         CommandPanel.LoadAtCommandSets(config.AtCommandSets, config.SelectedAtCommandSetName);
@@ -1108,6 +1117,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
             var window = CreateLocalWindow(windowConfig.Id, windowConfig.Title);
             window.PortName = windowConfig.PortName;
             window.BaudRate = windowConfig.BaudRate;
+            window.ReceiveFormat = windowConfig.ReceiveFormat;
             window.AutoSaveEnabled = windowConfig.AutoSaveEnabled;
             window.IsShared = windowConfig.IsShared;
             window.IsSelectedForSend = windowConfig.IsSelectedForSend;
@@ -1167,7 +1177,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (!window.IsRemote) ConfigurePortOwnership?.Invoke(window);
         window.ApplyReceiveSilenceReconnectSeconds(ReceiveSilenceReconnectSeconds);
         window.SetLogSessionDirectoryProvider(GetOrCreateLogSessionDirectory);
-        window.LinesReceived += SerialWindow_LinesReceived;
+        window.SharedLinesReceived += SerialWindow_LinesReceived;
         window.PropertyChanged += SerialWindow_PropertyChanged;
         SerialWindows.Add(window);
     }
@@ -1206,7 +1216,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
 
     private void UnregisterSerialWindow(SerialWindowViewModel window)
     {
-        window.LinesReceived -= SerialWindow_LinesReceived;
+        window.SharedLinesReceived -= SerialWindow_LinesReceived;
         window.PropertyChanged -= SerialWindow_PropertyChanged;
     }
 
@@ -1442,6 +1452,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         if (e.PropertyName is nameof(SerialWindowViewModel.Title) or
             nameof(SerialWindowViewModel.PortName) or
             nameof(SerialWindowViewModel.BaudRate) or
+            nameof(SerialWindowViewModel.ReceiveFormat) or
             nameof(SerialWindowViewModel.PageIndex) or
             nameof(SerialWindowViewModel.PagePosition) or
             nameof(SerialWindowViewModel.AutoSaveEnabled) or
@@ -1868,7 +1879,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
         _collaborationLifetime.Cancel();
         _autoSaveTimer.Stop();
         _reconnectTimer?.Stop();
-        CommandHistory.CollectionChanged -= PersistedCollectionChanged;
+        CommandPanel.CommandHistoryEntries.CollectionChanged -= PersistedCollectionChanged;
         CommandGroups.CollectionChanged -= PersistedCollectionChanged;
         ImportedAtCommandSets.CollectionChanged -= PersistedCollectionChanged;
         Layout.PropertyChanged -= ForwardLayoutPropertyChanged;

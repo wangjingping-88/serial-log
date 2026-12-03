@@ -1,6 +1,7 @@
 <UserControl x:Class="SerialLog.App.Views.CommandPanelView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:commands="clr-namespace:SerialLog.Core.Commands;assembly=SerialLog.Core">
 
     <Grid x:Name="CommandPanelViewport" ClipToBounds="True">
         <Grid HorizontalAlignment="Stretch"
@@ -210,12 +211,17 @@
                     </WrapPanel>
                     <ListBox Grid.Row="1"
                              Margin="0,6,0,0"
-                             ItemsSource="{Binding CommandHistory}"
-                             SelectedItem="{Binding SelectedHistoryCommand, Mode=TwoWay}"
-                             Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=Window}}"
+                             ItemsSource="{Binding CommandPanel.CommandHistoryEntries}"
+                             SelectedItem="{Binding CommandPanel.SelectedHistoryEntry, Mode=TwoWay}"
+                             Tag="{Binding CommandPanel}"
                              PreviewKeyDown="CommandHistoryListBox_PreviewKeyDown">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate><TextBlock Text="{Binding DisplayText}" /></DataTemplate>
+                        </ListBox.ItemTemplate>
                         <ListBox.ContextMenu>
                             <ContextMenu>
+                                <MenuItem Header="复制命令"
+                                          Command="{Binding PlacementTarget.Tag.CopyHistoryCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
                                 <MenuItem Header="删除"
                                           Command="{Binding PlacementTarget.Tag.RemoveCommandHistoryItemCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"
                                           CommandParameter="{Binding PlacementTarget.SelectedItem, RelativeSource={RelativeSource AncestorType=ContextMenu}}" />
@@ -361,21 +367,88 @@
                         <ColumnDefinition Width="92" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
-                    <TextBox Grid.Row="0"
-                             Grid.Column="0"
-                             MinWidth="260"
-                             InputMethod.IsInputMethodEnabled="True"
-                             Text="{Binding CommandText, UpdateSourceTrigger=PropertyChanged}" />
+                    <Grid Grid.Row="0" Grid.Column="0" PreviewKeyDown="SingleCommandInput_PreviewKeyDown">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox Width="76" Margin="0,0,6,0" SelectedValuePath="Tag"
+                                  SelectedValue="{Binding CommandPanel.SelectedCommandFormat, Mode=TwoWay}"
+                                  AutomationProperties.Name="单条命令发送格式"
+                                  ToolTip="文本模式按原设置解析转义及行尾；HEX 发送原始字节，仅支持本地串口。">
+                            <ComboBoxItem Content="文本" Tag="{x:Static commands:CommandFormat.Text}" />
+                            <ComboBoxItem Content="HEX" Tag="{x:Static commands:CommandFormat.Hex}" />
+                        </ComboBox>
+                        <Border Grid.Column="1">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding CommandPanel.IsHexCommandFormat}" Value="True">
+                                            <Setter Property="Visibility" Value="Collapsed" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
+                            <TextBox Height="28" MinWidth="170" InputMethod.IsInputMethodEnabled="True"
+                                     AutomationProperties.Name="文本命令"
+                                     Text="{Binding CommandText, UpdateSourceTrigger=PropertyChanged}" />
+                        </Border>
+                        <Border Grid.Column="1">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding CommandPanel.IsHexCommandFormat}" Value="True">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
+                            <TextBox x:Name="SingleCommandHexInput" Height="28" MinWidth="170"
+                                     InputMethod.IsInputMethodEnabled="False" AcceptsReturn="True"
+                                     AutomationProperties.Name="HEX 命令"
+                                     AutomationProperties.HelpText="{Binding CommandPanel.HexInputError}"
+                                     ToolTip="支持粘贴多行字节；Enter 发送，Shift+Enter 插入换行。"
+                                     Text="{Binding CommandPanel.HexCommandDraft, UpdateSourceTrigger=PropertyChanged}" />
+                        </Border>
+                        <TextBlock Grid.Row="1" Grid.Column="1" Margin="4,3,4,0" TextWrapping="Wrap"
+                                   AutomationProperties.LiveSetting="Polite">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                    <Setter Property="Text" Value="{Binding CommandPanel.HexInputError}" />
+                                    <Setter Property="Foreground" Value="{DynamicResource DangerBrush}" />
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding CommandPanel.IsHexCommandFormat}" Value="True">
+                                            <Setter Property="Visibility" Value="Visible" />
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding CommandPanel.HexInputError}" Value="{x:Null}">
+                                            <Setter Property="Text" Value="{Binding CommandPanel.HexInputHelp}" />
+                                            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </Grid>
                     <ComboBox Grid.Row="0"
                               Grid.Column="1"
+                              VerticalAlignment="Top"
+                              IsEnabled="{Binding CommandPanel.IsTextCommandFormat}"
+                              AutomationProperties.Name="文本命令行尾"
                               ItemsSource="{Binding LineEndingOptions}"
                               SelectedItem="{Binding SelectedLineEnding}" />
                     <Button Grid.Row="0"
                             Grid.Column="2"
                             Content="发送"
+                            VerticalAlignment="Top"
                             Style="{StaticResource PrimaryButton}"
                             Command="{Binding SendCommand}" />
-                    <CheckBox Grid.Row="2" Grid.ColumnSpan="3" VerticalAlignment="Top" Margin="0,8,0,0" Content="解析转义字符（\r、\n、\t、\\）" IsChecked="{Binding InterpretCommandEscapes}" ToolTip="默认开启；转义换行与后续数据在一次写入中发送。末尾仍追加右侧选择的换行符，选 None 可不追加。" />
+                    <CheckBox Grid.Row="2" Grid.ColumnSpan="3" VerticalAlignment="Top" Margin="0,8,0,0" Content="解析转义字符（\r、\n、\t、\\）" IsChecked="{Binding InterpretCommandEscapes}" IsEnabled="{Binding CommandPanel.IsTextCommandFormat}" ToolTip="默认开启；转义换行与后续数据在一次写入中发送。末尾仍追加右侧选择的换行符，选 None 可不追加。" />
                     <Grid Grid.Row="1"
                           Grid.Column="0"
                           Grid.ColumnSpan="3"

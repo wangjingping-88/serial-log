@@ -18,6 +18,7 @@ using SerialLog.App.Shortcuts;
 using SerialLog.App.Updates;
 using SerialLog.App.ViewModels;
 using SerialLog.App.Views;
+using SerialLog.Core.Commands;
 using SerialLog.Update;
 
 namespace SerialLog.App;
@@ -63,6 +64,7 @@ public partial class MainWindow : Window
     private readonly UpdateService _updateService;
     private readonly StaClipboardTextService _clipboardTextService = new();
     private readonly CancellationTokenSource _updateCancellation = new();
+    private readonly string[] _startupArguments = Environment.GetCommandLineArgs();
     private Point _serialDragStartPoint;
     private string? _serialDragWindowId;
     private Point _commandPanelDragStartPoint;
@@ -81,7 +83,9 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         _portMonitor = new LocalPortMonitor(Path.Combine(SerialLog.Core.Configuration.ApplicationDataPaths.DataDirectory, "port-inventory.json"));
-        _workspaces = new TestWorkspaceManager(SerialLog.Core.Configuration.ApplicationDataPaths.WorkspaceFile, portMonitor: _portMonitor);
+        var updateLaunch = UpdateStartupGuard.IsUpdateLaunch(_startupArguments);
+        _workspaces = new TestWorkspaceManager(SerialLog.Core.Configuration.ApplicationDataPaths.WorkspaceFile,
+            portMonitor: _portMonitor, deferPersistence: updateLaunch);
         DeleteWorkspaceButton.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding(nameof(TestWorkspaceManager.CanDeleteWorkspace))
         {
             Source = _workspaces
@@ -97,6 +101,7 @@ public partial class MainWindow : Window
         WorkspaceSelector.ItemsSource = _workspaces.Workspaces;
         WorkspaceSelector.SelectedItem = _workspaces.Active;
         InitializePortInventory();
+        if (updateLaunch) IsEnabled = false;
     }
 
     private void WorkspaceSelector_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -352,15 +357,14 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        if (_viewModel.IsCommandPanelFloating && !_viewModel.IsCommandPanelHidden) ShowFloatingCommandWindow();
-        _updateService.TryConfirmStartedUpdate(Environment.GetCommandLineArgs(), out _);
-
         if (_startupUpdateCheckStarted)
         {
             return;
         }
 
         _startupUpdateCheckStarted = true;
+        if (UpdateStartupGuard.IsUpdateLaunch(_startupArguments) && !await CompleteUpdateStartupAsync()) return;
+        if (_viewModel.IsCommandPanelFloating && !_viewModel.IsCommandPanelHidden) ShowFloatingCommandWindow();
         try
         {
             await Task.Delay(TimeSpan.FromSeconds(3), _updateCancellation.Token);
@@ -368,6 +372,36 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
+        }
+    }
+
+    private async Task<bool> CompleteUpdateStartupAsync()
+    {
+        try
+        {
+            await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            _updateCancellation.Token.ThrowIfCancellationRequested();
+            UpdateStartupGuard.ValidateLaunch(_startupArguments, AppContext.BaseDirectory, UpdatePaths.DefaultUpdateRoot);
+            if (!_updateService.TryConfirmStartedUpdate(_startupArguments, out var error))
+                throw new IOException(error ?? "无法写入更新启动确认。");
+
+            // 写出确认并不等于旧助手已提交；在回滚窗口内仍不允许写入新版配置。
+            await UpdateStartupGuard.WaitForCommitAsync(_startupArguments, AppContext.BaseDirectory,
+                UpdatePaths.DefaultUpdateRoot, TimeSpan.FromSeconds(15), _updateCancellation.Token);
+            _updateCancellation.Token.ThrowIfCancellationRequested();
+            _workspaces.EnablePersistenceAfterUpdate();
+            IsEnabled = true;
+            return true;
+        }
+        catch (OperationCanceledException) when (_updateCancellation.IsCancellationRequested) { return false; }
+        catch (Exception exception)
+        {
+            CrashLogWriter.Write("等待更新完成后迁移工作区", exception);
+            MessageBox.Show(this, $"未能确认更新和工作区迁移已完成，原工作区文件保持不变。请关闭程序，等更新助手退出后重新打开。\n\n{exception.Message}",
+                "Serial Log 更新提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            _applicationExitConfirmed = true;
+            Close();
+            return false;
         }
     }
 
@@ -1490,11 +1524,38 @@ public partial class MainWindow : Window
             return;
         }
 
+        var window = listBox.DataContext as SerialWindowViewModel;
         foreach (var menuItem in contextMenu.Items.OfType<MenuItem>())
         {
-            menuItem.IsEnabled = listBox.SelectedItems.Count > 0 &&
-                                 !_isLogCopyInProgress &&
-                                 !_clipboardTextService.IsBusy;
+            if (Equals(menuItem.Tag, "CopyLog"))
+            {
+                menuItem.IsEnabled = listBox.SelectedItems.Count > 0 &&
+                                     !_isLogCopyInProgress &&
+                                     !_clipboardTextService.IsBusy;
+            }
+            else if (Equals(menuItem.Tag, "ReceiveDisplay"))
+            {
+                menuItem.Visibility = window is { IsLocalSerial: true } ? Visibility.Visible : Visibility.Collapsed;
+                menuItem.IsEnabled = window?.CanChangeSerialSettings == true;
+                foreach (var formatItem in menuItem.Items.OfType<MenuItem>())
+                {
+                    formatItem.IsChecked = window is not null &&
+                        Enum.TryParse<CommandFormat>(formatItem.Tag as string, out var format) && format == window.ReceiveFormat;
+                }
+            }
+        }
+    }
+
+    private void SetLogReceiveFormat_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MenuItem { DataContext: SerialWindowViewModel window, Tag: string tag } ||
+            !window.CanChangeSerialSettings || !Enum.TryParse<CommandFormat>(tag, out var format)) return;
+
+        window.ReceiveFormat = format;
+        var label = format == CommandFormat.Hex ? "HEX" : "文本";
+        if (_viewModel.SerialWindows.Contains(window))
+        {
+            _viewModel.StatusText = $"{window.Title}：后续接收以{label}显示";
         }
     }
 

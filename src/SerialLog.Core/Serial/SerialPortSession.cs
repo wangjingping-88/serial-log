@@ -7,7 +7,7 @@ using SerialLog.Core.Logging;
 
 namespace SerialLog.Core.Serial;
 
-public sealed class SerialPortSession : ICommandTarget, IDisposable
+public sealed class SerialPortSession : ICommandTarget, IRawCommandTarget, IDisposable
 {
     private static readonly TimeSpan DefaultReceiveHealthCheckInterval = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan DriverWarningReportInterval = TimeSpan.FromSeconds(30);
@@ -17,7 +17,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
     private readonly IClock _clock;
     private TimeSpan? _receiveSilenceTimeout;
     private readonly TimeSpan _receiveHealthCheckInterval;
-    private readonly LogLineParser _parser = new();
+    private readonly SerialReceiveLogFormatter _receiveLog = new();
     private readonly object _openLock = new();
     private readonly object _receiveLock = new();
     private readonly object _serialPortLock = new();
@@ -76,7 +76,20 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         get => Volatile.Read(ref _isReceiveVerified) == 1;
     }
 
+    public bool CanSendRaw => true;
+
+    public CommandFormat ReceiveFormat
+    {
+        get { lock (_receiveLock) return _receiveLog.Format; }
+        set
+        {
+            if (value is not (CommandFormat.Text or CommandFormat.Hex)) throw new ArgumentOutOfRangeException(nameof(value));
+            lock (_receiveLock) _receiveLog.ChangeFormat(value);
+        }
+    }
+
     public event EventHandler<IReadOnlyList<ReceivedLogLine>>? LinesReceived;
+    public event EventHandler<IReadOnlyList<ReceivedLogLine>>? SharedLinesReceived;
 
     public event EventHandler<string>? StatusChanged;
 
@@ -98,7 +111,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         var generation = Volatile.Read(ref _connectionGeneration);
         WaitForDriverCleanup(portName);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _isDisposed) == 1, this);
-        _parser.Reset();
+        lock (_receiveLock) _receiveLog.Reset();
         PortName = portName;
         BaudRate = baudRate;
         WriteDiagnostic(null, $"打开请求；port={portName}; baud={baudRate}; runtime={Environment.Version}; portsAssembly={typeof(SerialPort).Assembly.GetName().Version}; coreBuild={typeof(SerialPortSession).Module.ModuleVersionId}; appDirectory={AppContext.BaseDirectory}");
@@ -180,7 +193,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         serialPort.PinChanged -= OnPinChanged;
         WriteDiagnostic(serialPort, $"主动关闭；caller={origin?.DeclaringType?.Name}.{origin?.Name}");
         ScheduleDriverCleanup(serialPort, PortName);
-        lock (_receiveLock) _parser.Reset();
+        lock (_receiveLock) _receiveLog.Reset();
         NotifyStatus("未连接");
         NotifyConnectionState();
     }
@@ -248,7 +261,19 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
     public Task SendAsync(string payload, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        return SendBytesAsync(Encoding.UTF8.GetBytes(payload), cancellationToken);
+    }
 
+    public Task SendRawAsync(ReadOnlyMemory<byte> payload, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (payload.IsEmpty) throw new ArgumentException("HEX 内容不能为空。", nameof(payload));
+        if (payload.Length > HexCodec.MaxPayloadBytes) throw new ArgumentException("HEX 数据超过单次 4 KiB 上限。", nameof(payload));
+        return SendBytesAsync(payload.ToArray(), cancellationToken);
+    }
+
+    private Task SendBytesAsync(byte[] payload, CancellationToken cancellationToken)
+    {
         return Task.Run(async () =>
         {
             await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -262,7 +287,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
                     serialPort = _serialPort;
                     if (serialPort is null || !IsConnected) throw new InvalidOperationException("串口未连接。");
                 }
-                try { WriteBytes(serialPort, Encoding.UTF8.GetBytes(payload)); }
+                try { WriteBytes(serialPort, payload); }
                 catch (TimeoutException ex)
                 {
                     WriteDiagnostic(serialPort, $"发送超时，未自动重发，需核对设备接收结果；{ex}");
@@ -289,7 +314,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 if (_binaryLease is not null) throw new InvalidOperationException("串口已有烧录任务。");
                 if (_serialPort is null || !IsConnected) throw new IOException("串口未连接。");
-                _parser.Reset();
+                _receiveLog.Reset();
                 var serialPort = _serialPort;
                 SerialBinaryLease? lease = null;
                 lease = new SerialBinaryLease(async (bytes, ct) =>
@@ -338,11 +363,11 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
             {
                 if (!ReferenceEquals(_binaryLease, lease)) return;
                 _binaryLease = null;
-                if (!lease.HasObservedText) _parser.Reset();
+                if (!lease.HasObservedText) _receiveLog.Reset();
                 _lastReceiveActivity = _clock.Now;
                 // 最终 ACK 后已到达的启动文本不能丢失；剔除协议控制字节。
                 var tail = lease.SwitchMode(BinaryReceiveMode.LogOnly);
-                if (IsConnected && tail.Length > 0) tailLines = _parser.Append(tail, _clock.Now);
+                if (IsConnected && tail.Length > 0) tailLines = _receiveLog.AppendFirmwareText(tail, _clock.Now);
             }
         }
         finally { _writeGate.Release(); }
@@ -352,7 +377,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
     private void ObserveFirmwareText(ReadOnlyMemory<byte> bytes)
     {
         IReadOnlyList<ReceivedLogLine> lines;
-        lock (_receiveLock) lines = IsConnected ? _parser.Append(bytes.Span, _clock.Now) : [];
+        lock (_receiveLock) lines = IsConnected ? _receiveLog.AppendFirmwareText(bytes.Span, _clock.Now) : [];
         if (lines.Count > 0) PublishLines(lines);
     }
 
@@ -362,10 +387,10 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         lock (_receiveLock)
         {
             if (!ReferenceEquals(_binaryLease, lease)) throw new IOException("烧录串口租约已失效。");
-            if (mode == BinaryReceiveMode.LogOnly && !lease.HasObservedText) _parser.Reset();
+            if (mode == BinaryReceiveMode.LogOnly && !lease.HasObservedText) _receiveLog.Reset();
             var text = lease.SwitchMode(mode);
             // 模式切换与物理接收串行；不会创建第二个串口读取者。
-            if (IsConnected && text.Length > 0) lines = _parser.Append(text, _clock.Now);
+            if (IsConnected && text.Length > 0) lines = _receiveLog.AppendFirmwareText(text, _clock.Now);
         }
         if (lines.Count > 0) PublishLines(lines);
         return ValueTask.CompletedTask;
@@ -395,6 +420,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         long? expectedGeneration = null)
     {
         IReadOnlyList<ReceivedLogLine> lines;
+        IReadOnlyList<ReceivedLogLine>? sharedLines;
         bool firstReceive;
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         try
@@ -403,7 +429,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
             {
                 // 等待接收锁期间连接可能已替换，旧回调不得消费新连接的解析器/租约。
                 if (!IsCurrentConnection(serialPort) || expectedGeneration is not null && expectedGeneration != Volatile.Read(ref _connectionGeneration)) return true;
-                lines = ReadAvailableLines(serialPort, out firstReceive);
+                lines = ReadAvailableLines(serialPort, out sharedLines, out firstReceive);
             }
         }
         catch (Exception ex)
@@ -414,7 +440,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         PublishRuntimeNotices(serialPort);
         var parsed = System.Diagnostics.Stopwatch.GetTimestamp();
         // 显示/保存/协作订阅者异常不是串口故障，不应关闭正常的物理连接。
-        if (lines.Count > 0 && IsCurrentConnection(serialPort)) PublishLines(lines);
+        if ((lines.Count > 0 || sharedLines is { Count: > 0 }) && IsCurrentConnection(serialPort)) PublishLines(lines, sharedLines);
         if (firstReceive && IsCurrentConnection(serialPort))
         {
             NotifyStatus("已连接");
@@ -474,8 +500,10 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         ReportDiagnostic($"串口驱动报告错误：{e.EventType}{suffix}");
     }
 
-    private IReadOnlyList<ReceivedLogLine> ReadAvailableLines(SerialPort serialPort, out bool firstReceive)
+    private IReadOnlyList<ReceivedLogLine> ReadAvailableLines(SerialPort serialPort,
+        out IReadOnlyList<ReceivedLogLine>? shared, out bool firstReceive)
     {
+        shared = null;
         firstReceive = false;
         _runtimes.TryGetValue(serialPort, out var runtime);
         if (runtime is null && !serialPort.IsOpen)
@@ -484,6 +512,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         }
 
         var lines = new List<ReceivedLogLine>();
+        List<ReceivedLogLine>? sharedLines = null;
         var buffer = ArrayPool<byte>.Shared.Rent(ReceiveReadChunkSize);
         try
         {
@@ -501,12 +530,28 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
 
                 var receivedAt = _clock.Now;
                 drainedBytes += read;
-                if (_binaryLease is { IsLogOnly: false } lease) lease.Receive(buffer.AsSpan(0, read));
-                else lines.AddRange(_parser.Append(buffer.AsSpan(0, read), receivedAt));
-                firstReceive |= MarkReceiveActivity(serialPort, lines, receivedAt);
+                var bytes = buffer.AsSpan(0, read);
+                if (_binaryLease is { } lease)
+                {
+                    if (lease.IsLogOnly)
+                    {
+                        var text = _receiveLog.AppendFirmwareText(bytes, receivedAt);
+                        lines.AddRange(text);
+                        sharedLines?.AddRange(text);
+                    }
+                    else lease.Receive(bytes);
+                }
+                else
+                {
+                    var batch = _receiveLog.Append(bytes, receivedAt);
+                    if (sharedLines is null && !ReferenceEquals(batch.Local, batch.Shared)) sharedLines = [.. lines];
+                    lines.AddRange(batch.Local);
+                    sharedLines?.AddRange(batch.Shared);
+                }
+                firstReceive |= MarkReceiveActivity(serialPort, lines, sharedLines, receivedAt);
                 // 首批完整行及时交付，不等待下一次 Read 或持续流达到 256 KiB。
                 // 剩余数据由事件唤醒或 50 ms 补捞；二进制仍沿唯一接收通道处理。
-                if (lines.Count > 0) break;
+                if (lines.Count > 0 || sharedLines is { Count: > 0 }) break;
             }
         }
         finally
@@ -514,6 +559,7 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
+        shared = sharedLines;
         return lines;
     }
 
@@ -525,7 +571,8 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         }
     }
 
-    private bool MarkReceiveActivity(SerialPort serialPort, List<ReceivedLogLine> lines, DateTimeOffset receivedAt)
+    private bool MarkReceiveActivity(SerialPort serialPort, List<ReceivedLogLine> lines,
+        List<ReceivedLogLine>? shared, DateTimeOffset receivedAt)
     {
         var firstReceive = false;
         lock (_serialPortLock)
@@ -544,7 +591,9 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         if (firstReceive)
         {
             // 与当前接收内容同批发布，不能在解析之前调用显示/保存/协作订阅者。
-            lines.Insert(0, new ReceivedLogLine(receivedAt, "[SerialLog] 串口接收已验证"));
+            var diagnostic = new ReceivedLogLine(receivedAt, "[SerialLog] 串口接收已验证");
+            lines.Insert(0, diagnostic);
+            shared?.Insert(0, diagnostic);
         }
         return firstReceive;
     }
@@ -700,12 +749,18 @@ public sealed class SerialPortSession : ICommandTarget, IDisposable
         catch (Exception ex) { SerialDiagnosticLog.Write($"session={Id}; {message}; 状态采集失败={ex.GetType().Name}: {ex.Message}"); }
     }
 
-    private void PublishLines(IReadOnlyList<ReceivedLogLine> lines)
+    private void PublishLines(IReadOnlyList<ReceivedLogLine> lines, IReadOnlyList<ReceivedLogLine>? shared = null)
     {
-        if (LinesReceived is not { } subscribers) return;
-        foreach (EventHandler<IReadOnlyList<ReceivedLogLine>> subscriber in subscribers.GetInvocationList())
-            try { subscriber(this, lines); }
-            catch (Exception ex) { SerialDiagnosticLog.Write($"session={Id}; 日志订阅者异常，连接保持；{ex}"); }
+        Invoke(LinesReceived, lines);
+        Invoke(SharedLinesReceived, shared ?? lines);
+
+        void Invoke(EventHandler<IReadOnlyList<ReceivedLogLine>>? subscribers, IReadOnlyList<ReceivedLogLine> batch)
+        {
+            if (subscribers is null || batch.Count == 0) return;
+            foreach (EventHandler<IReadOnlyList<ReceivedLogLine>> subscriber in subscribers.GetInvocationList())
+                try { subscriber(this, batch); }
+                catch (Exception ex) { SerialDiagnosticLog.Write($"session={Id}; 日志订阅者异常，连接保持；{ex}"); }
+        }
     }
 
     private void NotifyStatus(string status)

@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
+using System.IO;
 using SerialLog.App.Infrastructure;
 using SerialLog.Core.Commands;
 using SerialLog.Core.Configuration;
@@ -35,6 +36,7 @@ public sealed class CommandGroupSchedulerViewModel : ObservableObject, IDisposab
         public TaskCompletionSource<CommandGroupRunResult> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
     private readonly Func<IReadOnlyList<ICommandTarget>> _targets;
+    private readonly Func<IReadOnlyList<ICommandTarget>> _hexCapabilityTargets;
     private readonly Func<string, string?> _externalConflict;
     private readonly Func<ICommandTarget, string> _resourceKey;
     private readonly Action<string> _setStatus;
@@ -53,9 +55,11 @@ public sealed class CommandGroupSchedulerViewModel : ObservableObject, IDisposab
 
     public CommandGroupSchedulerViewModel(ObservableCollection<CommandGroupEditorViewModel> groups,
         Func<IReadOnlyList<ICommandTarget>> targets, Action<string> setStatus,
-        Func<string, string?>? externalConflict = null, Func<ICommandTarget, string>? resourceKey = null)
+        Func<string, string?>? externalConflict = null, Func<ICommandTarget, string>? resourceKey = null,
+        Func<IReadOnlyList<ICommandTarget>>? hexCapabilityTargets = null)
     {
         Groups = groups; _targets = targets; _setStatus = setStatus;
+        _hexCapabilityTargets = hexCapabilityTargets ?? targets;
         _externalConflict = externalConflict ?? (_ => null); _resourceKey = resourceKey ?? (target => target.Id);
         RunGroupCommand = new RelayCommand(p => { if (p is CommandGroupEditorViewModel g) _ = StartGroupAsync(g); }, p => p is CommandGroupEditorViewModel g && CanRun(g));
         RunOnceCommand = new RelayCommand(p => { if (p is CommandGroupEditorViewModel g) _ = StartGroupAsync(g, 1); }, p => p is CommandGroupEditorViewModel g && CanRun(g));
@@ -155,13 +159,14 @@ public sealed class CommandGroupSchedulerViewModel : ObservableObject, IDisposab
         var available = _targets().ToDictionary(t => t.Id);
         var targets = snapshot.TargetIds.Distinct().Where(available.ContainsKey).Select(id => available[id]).ToArray();
         var resources = targets.Select(_resourceKey).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var commands = snapshot.GetCommandEntries();
         lock (_gate)
         {
             if (_disposed || token.IsCancellationRequested) error = "任务已取消";
             else if (_runs.ContainsKey(group.Id) || !fromQueue && !CanRun(group)) error = "该命令组已经在运行或队列中";
-            else if (snapshot.Commands.Count == 0 || snapshot.Commands.Any(string.IsNullOrWhiteSpace)) error = "命令组为空或包含空命令";
+            else if (commands.Count == 0 || commands.Any(command => string.IsNullOrWhiteSpace(command.Content))) error = "命令组为空或包含空命令";
             else if (snapshot.TargetIds.Count == 0) error = "请在命令组设置中选择目标窗口";
-            else error = snapshot.TargetIds.Select(_externalConflict).FirstOrDefault(reason => reason is not null);
+            else error = ValidateHexSnapshot(snapshot) ?? snapshot.TargetIds.Select(_externalConflict).FirstOrDefault(reason => reason is not null);
             if (error is null && (targets.Length != snapshot.TargetIds.Distinct().Count() || targets.Any(t => !t.IsConnected)))
                 error = "目标不存在、未连接或不可发送";
             if (error is null && resources.FirstOrDefault(_owners.ContainsKey) is { } occupied)
@@ -191,7 +196,7 @@ public sealed class CommandGroupSchedulerViewModel : ObservableObject, IDisposab
         {
             await Task.Yield();
             var config = run.Snapshot;
-            var group = new CommandGroup(config.Name, config.TargetIds.ToArray(), config.Commands.ToArray(), TimeSpan.FromMilliseconds(config.DelayMilliseconds), config.LineEnding, config.InterpretEscapes);
+            var group = ToRuntimeGroup(config);
             while (infiniteLoop || rounds < repeats)
             {
                 run.Cancellation.Token.ThrowIfCancellationRequested();
@@ -240,11 +245,36 @@ public sealed class CommandGroupSchedulerViewModel : ObservableObject, IDisposab
         var entries = Queue.ToArray();
         var groups = entries.Select(e => Groups.FirstOrDefault(g => g.Id == e.GroupId)).ToArray();
         if (groups.Any(g => g is null || g.IsInfiniteLoop)) { QueueStatus = "队列包含已删除或无限循环的命令组，请先调整。"; return Task.CompletedTask; }
-        _queueSnapshots = groups.Select(g => g!.ToConfig()).ToArray();
+        var snapshots = groups.Select(g => g!.ToConfig()).ToArray();
+        IReadOnlyList<ICommandTarget> capabilityTargets = snapshots.Any(config => config.CommandEntries is not null) ? _hexCapabilityTargets() : [];
+        for (var i = 0; i < snapshots.Length; i++)
+        {
+            if (ValidateHexSnapshot(snapshots[i], capabilityTargets) is not { } error) continue;
+            foreach (var entry in entries) entry.Status = "未执行";
+            entries[i].Status = error;
+            QueueStatus = $"队列第 {i + 1} 项“{snapshots[i].Name}”未通过检查：{error}";
+            _setStatus(QueueStatus);
+            return Task.CompletedTask;
+        }
+        _queueSnapshots = snapshots;
         foreach (var entry in entries) entry.Status = "等待执行";
         _queueCancellation = new(); IsQueueRunning = true;
         _queueTask = RunQueueAsync(entries, groups.Select(g => g!).ToArray(), _queueSnapshots, _queueCancellation);
         return _queueTask;
+    }
+
+    private static CommandGroup ToRuntimeGroup(CommandGroupConfig config) => new(config.Name, config.TargetIds,
+        config.Commands, TimeSpan.FromMilliseconds(config.DelayMilliseconds), config.LineEnding, config.InterpretEscapes)
+    {
+        CommandEntries = config.CommandEntries
+    };
+
+    private string? ValidateHexSnapshot(CommandGroupConfig config, IReadOnlyList<ICommandTarget>? capabilityTargets = null)
+    {
+        if (config.CommandEntries is null) return null;
+        try { CommandGroupExecutor.ValidateHex(ToRuntimeGroup(config), capabilityTargets ?? _hexCapabilityTargets()); }
+        catch (InvalidDataException ex) { return ex.Message; }
+        return null;
     }
     private async Task RunQueueAsync(CommandGroupQueueItemViewModel[] entries, CommandGroupEditorViewModel[] groups,
         CommandGroupConfig[] snapshots, CancellationTokenSource cancellation)

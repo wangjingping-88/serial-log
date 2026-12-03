@@ -18,12 +18,16 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
     private readonly Action<string> _setStatus;
     private readonly Func<string, string, bool> _confirmDelete;
     private readonly Func<string, string?> _editImportedAtCommand;
-    private readonly Func<string, string?> _editCommandInGroup;
+    private readonly Func<CommandEntry, CommandEntry?> _editCommandInGroup;
     private readonly Func<string, Task> _copyCommandText;
     private readonly StaClipboardTextService _commandClipboard = new();
     private bool _isCommandCopyInProgress;
     private string _commandText = string.Empty;
-    private string? _selectedHistoryCommand;
+    private string _hexCommandText = string.Empty;
+    private bool _showEmptyHexError;
+    private CommandFormat _selectedCommandFormat;
+    private CommandEntry? _selectedHistoryEntry;
+    private bool _syncingHistory;
     private LineEnding _selectedLineEnding = LineEnding.CrLf;
     private int _singleCommandLoopIntervalMilliseconds = 1000;
     private int _singleCommandLoopCount;
@@ -38,6 +42,7 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
     private string _statusText = string.Empty;
     private CancellationTokenSource? _singleCommandLoopCts;
     private Task _singleLoopTask = Task.CompletedTask;
+    internal Task SingleLoopCompletion => _singleLoopTask;
     private IReadOnlyList<string> _singleLoopTargets = [];
     public CommandGroupSchedulerViewModel GroupScheduler { get; }
     internal Func<string, bool>? GroupDeletionGuard { get; set; }
@@ -75,12 +80,16 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
         _setStatus = setStatus;
         _confirmDelete = confirmDelete ?? ConfirmDeleteWithDialog;
         _editImportedAtCommand = editImportedAtCommand ?? EditImportedAtCommandWithDialog;
-        _editCommandInGroup = editCommandInGroup ?? (command => EditCommandWithDialog(command, "编辑命令组中的命令", "保存后替换选中的命令，不会新增条目。"));
+        _editCommandInGroup = editCommandInGroup is not null
+            ? entry => editCommandInGroup(entry.Content) is { } content ? entry with { Content = content } : null
+            : entry => CommandEntryEditWindow.Prompt(Application.Current?.Windows.OfType<Window>().FirstOrDefault(w => w.IsActive)
+                ?? Application.Current?.MainWindow, entry);
         _copyCommandText = copyCommandText ?? _commandClipboard.SetTextAsync;
         GroupScheduler = new(CommandGroups, () => SerialWindows.Where(w => w.CanSendCommands).Cast<ICommandTarget>().ToArray(), SetStatus,
             id => SerialWindows.Any(w => w.Id == id && w.IsFirmwareBusy) ? "目标正在烧录" :
                 IsSingleCommandLoopRunning && _singleLoopTargets.Contains(id) ? "目标被单条命令循环占用" : null,
-            target => target is SerialWindowViewModel window ? window.CommandResourceKey : target.Id);
+            target => target is SerialWindowViewModel window ? window.CommandResourceKey : target.Id,
+            hexCapabilityTargets: () => SerialWindows.Cast<ICommandTarget>().ToArray());
         GroupScheduler.ConfigurationChanged += (_, _) =>
         { OnPropertyChanged(nameof(CommandGroups)); ClearCommandGroupsCommand?.RaiseCanExecuteChanged(); };
         GroupScheduler.PropertyChanged += (_, e) =>
@@ -106,12 +115,13 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
             parameter => !_isCommandCopyInProgress && CanOperateGroupCommand(parameter));
         ClearCommandHistoryCommand = new RelayCommand(ClearCommandHistory);
         RemoveCommandHistoryItemCommand = new RelayCommand(RemoveCommandHistoryItem);
+        CopyHistoryCommand = new AsyncRelayCommand(CopySelectedHistoryAsync, () => SelectedHistoryEntry is not null);
         FillSingleCommandFromHistoryCommand = new RelayCommand(
             FillSingleCommandFromSelectedHistory,
-            () => !string.IsNullOrWhiteSpace(SelectedHistoryCommand));
+            () => SelectedHistoryEntry is not null);
         AddHistoryCommandToGroupCommand = new RelayCommand(
             AddSelectedHistoryCommandToGroup,
-            () => SelectedCommandGroup is not null && !string.IsNullOrWhiteSpace(SelectedHistoryCommand));
+            () => SelectedCommandGroup is not null && SelectedHistoryEntry is not null);
         RemoveImportedAtCommandCommand = new RelayCommand(RemoveImportedAtCommand);
         EditImportedAtCommandCommand = new RelayCommand(EditImportedAtCommand);
         AddAtCommandSetCommand = new RelayCommand(AddAtCommandSet);
@@ -132,6 +142,8 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
         ImportedAtCommandSets.Add(new AtCommandSetViewModel("默认"));
         SelectedAtCommandSet = ImportedAtCommandSets[0];
 
+        CommandHistory.CollectionChanged += LegacyCommandHistoryChanged;
+        CommandHistoryEntries.CollectionChanged += TypedCommandHistoryChanged;
         SerialWindows.CollectionChanged += SerialWindows_CollectionChanged;
         RefreshObservedSerialWindows();
         InitializeCommandGroupLists();
@@ -140,6 +152,7 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
     public ObservableCollection<SerialWindowViewModel> SerialWindows { get; }
 
     public ObservableCollection<string> CommandHistory { get; } = [];
+    public ObservableCollection<CommandEntry> CommandHistoryEntries { get; } = [];
 
     public ObservableCollection<AtCommandSetViewModel> ImportedAtCommandSets { get; } = [];
 
@@ -171,6 +184,7 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
     public RelayCommand ClearCommandHistoryCommand { get; }
 
     public RelayCommand RemoveCommandHistoryItemCommand { get; }
+    public AsyncRelayCommand CopyHistoryCommand { get; }
 
     public RelayCommand FillSingleCommandFromHistoryCommand { get; }
 
@@ -226,22 +240,68 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
 
     public string CommandText
     {
-        get => _commandText;
-        set => SetProperty(ref _commandText, value);
+        get => IsHexCommandFormat ? HexCommandDraft : TextCommandDraft;
+        set { if (IsHexCommandFormat) HexCommandDraft = value; else TextCommandDraft = value; }
     }
+
+    public string TextCommandDraft
+    {
+        get => _commandText;
+        set { if (SetProperty(ref _commandText, value) && IsTextCommandFormat) OnPropertyChanged(nameof(CommandText)); }
+    }
+
+    public string HexCommandDraft
+    {
+        get => _hexCommandText;
+        set
+        {
+            if (!SetProperty(ref _hexCommandText, value)) return;
+            _showEmptyHexError = false;
+            if (IsHexCommandFormat) OnPropertyChanged(nameof(CommandText));
+            OnPropertyChanged(nameof(HexInputHelp));
+            OnPropertyChanged(nameof(HexInputError));
+        }
+    }
+
+    public CommandFormat SelectedCommandFormat
+    {
+        get => _selectedCommandFormat;
+        set
+        {
+            if (!Enum.IsDefined(value) || !SetProperty(ref _selectedCommandFormat, value)) return;
+            OnPropertyChanged(nameof(IsHexCommandFormat));
+            OnPropertyChanged(nameof(IsTextCommandFormat));
+            OnPropertyChanged(nameof(CommandText));
+        }
+    }
+
+    public bool IsHexCommandFormat => SelectedCommandFormat == CommandFormat.Hex;
+    public bool IsTextCommandFormat => !IsHexCommandFormat;
+
+    public string HexInputHelp => HexCodec.TryParse(HexCommandDraft, out var bytes, out _)
+        ? $"{bytes.Length:N0} 字节 · 例如 00 80 FF · 不追加行尾"
+        : "0 字节 · 例如 00 80 FF 或 0080FF · 不追加行尾";
+
+    public string? HexInputError => (_showEmptyHexError || !string.IsNullOrWhiteSpace(HexCommandDraft)) &&
+        !HexCodec.TryParse(HexCommandDraft, out _, out var error) ? error : null;
 
     public string? SelectedHistoryCommand
     {
-        get => _selectedHistoryCommand;
+        get => SelectedHistoryEntry?.Content;
+        set => SelectedHistoryEntry = string.IsNullOrWhiteSpace(value) ? null : new(CommandFormat.Text, value);
+    }
+
+    public CommandEntry? SelectedHistoryEntry
+    {
+        get => _selectedHistoryEntry;
         set
         {
-            if (SetProperty(ref _selectedHistoryCommand, value) && !string.IsNullOrWhiteSpace(value))
-            {
-                ApplySelectedHistoryCommand(value);
-            }
-
+            if (!SetProperty(ref _selectedHistoryEntry, value)) return;
+            if (value is not null) ApplySelectedHistoryCommand(value);
+            OnPropertyChanged(nameof(SelectedHistoryCommand));
             FillSingleCommandFromHistoryCommand.RaiseCanExecuteChanged();
             AddHistoryCommandToGroupCommand.RaiseCanExecuteChanged();
+            CopyHistoryCommand.RaiseCanExecuteChanged();
         }
     }
 
@@ -428,7 +488,7 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
     {
         if (!string.IsNullOrWhiteSpace(command))
         {
-            ApplySelectedHistoryCommand(command);
+            ApplySelectedHistoryCommand(new(CommandFormat.Text, command));
         }
     }
 
@@ -453,18 +513,10 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
         SetStatus($"已调整命令顺序：{sourceIndex + 1} -> {targetIndex + 1}");
     }
 
-    private async Task SendSingleCommandAsync()
+    internal async Task SendSingleCommandAsync()
     {
-        if (string.IsNullOrWhiteSpace(CommandText))
-        {
-            SetStatus("请输入命令");
-            return;
-        }
-
-        var payload = CommandFormatter.ApplyLineEnding(CommandText.Trim(), SelectedLineEnding, InterpretCommandEscapes);
-        var targets = SerialWindows
-            .Where(window => window.CanSendCommands && window.IsSelectedForSend)
-            .ToArray();
+        if (!TryPrepareSingleSend(out var prepared, out var targets)) return;
+        if (targets.Length == 0) { SetStatus("请选择目标窗口"); return; }
         var sent = 0;
         var skipped = 0;
 
@@ -478,7 +530,7 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
 
             try
             {
-                await target.SendAsync(payload, CancellationToken.None);
+                await prepared.SendAsync(target, CancellationToken.None);
                 sent++;
             }
             catch
@@ -487,8 +539,48 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
             }
         }
 
-        AddHistory(CommandText.Trim());
+        AddHistory(prepared.Entry);
         SetStatus($"单条发送完成：成功 {sent}，跳过 {skipped}");
+    }
+
+    private sealed record PreparedSingleSend(CommandEntry Entry, string? TextPayload, byte[]? RawPayload)
+    {
+        public Task SendAsync(SerialWindowViewModel target, CancellationToken token) => RawPayload is { } raw
+            ? ((IRawCommandTarget)target).SendRawAsync(raw, token)
+            : target.SendAsync(TextPayload!, token);
+    }
+
+    private bool TryPrepareSingleSend(out PreparedSingleSend prepared, out SerialWindowViewModel[] targets)
+    {
+        prepared = null!;
+        targets = [];
+        var selected = SerialWindows.Where(window => window.IsSelectedForSend).ToArray();
+        var draft = CommandText;
+        if (IsHexCommandFormat)
+        {
+            if (!HexCodec.TryParse(draft, out var bytes, out var error))
+            {
+                _showEmptyHexError = true;
+                OnPropertyChanged(nameof(HexInputError));
+                SetStatus(error);
+                return false;
+            }
+            if (selected.Any(window => window.IsRemote))
+            {
+                SetStatus("HEX 只能发送到本地串口，请取消勾选远端窗口。本次未发送。");
+                return false;
+            }
+            prepared = new(new(CommandFormat.Hex, HexCodec.Format(bytes)), null, bytes);
+        }
+        else
+        {
+            draft = draft.Trim();
+            if (draft.Length == 0) { SetStatus("请输入命令"); return false; }
+            prepared = new(new(CommandFormat.Text, draft),
+                CommandFormatter.ApplyLineEnding(draft, SelectedLineEnding, InterpretCommandEscapes), null);
+        }
+        targets = selected.Where(window => window.CanSendCommands).ToArray();
+        return true;
     }
 
     private async Task ExecuteSelectedCommandGroupAsync()
@@ -504,16 +596,8 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(CommandText))
-        {
-            SetStatus("请输入命令");
-            return;
-        }
-
-        var targetIds = SerialWindows
-            .Where(window => window.CanSendCommands && window.IsSelectedForSend)
-            .Select(window => window.Id)
-            .ToArray();
+        if (!TryPrepareSingleSend(out var prepared, out var targets)) return;
+        var targetIds = targets.Select(window => window.Id).ToArray();
         if (targetIds.Length == 0)
         {
             SetStatus("请选择目标窗口");
@@ -525,12 +609,11 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
 
         _singleCommandLoopCts = new CancellationTokenSource();
         IsSingleCommandLoopRunning = true;
-        AddHistory(CommandText.Trim());
+        AddHistory(prepared.Entry);
         _singleLoopTargets = targetIds;
         _singleLoopTask = RunSingleCommandLoopAsync(
-            CommandText.Trim(),
-            SelectedLineEnding,
-            targetIds,
+            prepared,
+            targets,
             SingleCommandLoopCount,
             SingleCommandInfiniteLoop,
             TimeSpan.FromMilliseconds(SingleCommandLoopIntervalMilliseconds),
@@ -545,43 +628,14 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
     }
 
     private async Task RunSingleCommandLoopAsync(
-        string command,
-        LineEnding lineEnding,
-        IReadOnlyList<string> targetIds,
+        PreparedSingleSend prepared,
+        IReadOnlyList<SerialWindowViewModel> targets,
         int loopCount,
         bool infiniteLoop,
         TimeSpan loopDelay,
         CancellationTokenSource cancellationTokenSource)
     {
-        var group = new CommandGroup("单条命令循环", targetIds, [command], TimeSpan.Zero, lineEnding, InterpretCommandEscapes);
-        await RunLoopAsync(
-            "单条循环",
-            group,
-            loopCount,
-            infiniteLoop,
-            loopDelay,
-            cancellationTokenSource,
-            () => IsSingleCommandLoopRunning = false,
-            cts =>
-            {
-                if (ReferenceEquals(_singleCommandLoopCts, cts))
-                {
-                    _singleCommandLoopCts = null;
-                }
-            });
-    }
-
-
-    private async Task RunLoopAsync(
-        string label,
-        CommandGroup group,
-        int loopCount,
-        bool infiniteLoop,
-        TimeSpan loopDelay,
-        CancellationTokenSource cancellationTokenSource,
-        Action markStopped,
-        Action<CancellationTokenSource> clearSource)
-    {
+        const string label = "单条循环";
         var token = cancellationTokenSource.Token;
         var completedRounds = 0;
         var sent = 0;
@@ -595,14 +649,14 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
             while (infiniteLoop || completedRounds < loopCount)
             {
                 token.ThrowIfCancellationRequested();
-                var result = await CommandGroupExecutor.ExecuteAsync(
-                    group,
-                    SerialWindows.Where(window => window.CanSendCommands).ToArray(),
-                    token);
+                foreach (var target in targets)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (!target.IsConnected || !target.CanSendCommands) { skipped++; continue; }
+                    try { await prepared.SendAsync(target, token); sent++; }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { failed++; }
+                }
                 completedRounds++;
-                sent += result.SentCount;
-                skipped += result.SkippedCount;
-                failed += result.FailedCount;
                 SetStatus($"{label}中：第 {completedRounds}/{loopCountText} 轮，成功 {sent}，跳过 {skipped}，失败 {failed}");
 
                 if ((infiniteLoop || completedRounds < loopCount) && loopDelay > TimeSpan.Zero)
@@ -624,85 +678,106 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
         }
         finally
         {
-            markStopped();
-            clearSource(cancellationTokenSource);
+            _singleLoopTargets = [];
+            if (ReferenceEquals(_singleCommandLoopCts, cancellationTokenSource)) _singleCommandLoopCts = null;
+            IsSingleCommandLoopRunning = false;
             cancellationTokenSource.Dispose();
         }
     }
 
-    private void AddHistory(string command)
-    {
-        if (CommandHistory.Contains(command))
-        {
-            CommandHistory.Remove(command);
-        }
+    private void LegacyCommandHistoryChanged(object? sender, NotifyCollectionChangedEventArgs e) =>
+        MirrorHistoryChange(e, CommandHistoryEntries, (string content) => new CommandEntry(CommandFormat.Text, content));
 
-        CommandHistory.Insert(0, command);
-        while (CommandHistory.Count > 100)
+    private void TypedCommandHistoryChanged(object? sender, NotifyCollectionChangedEventArgs e) =>
+        MirrorHistoryChange(e, CommandHistory, (CommandEntry entry) => entry.Content);
+
+    private void MirrorHistoryChange<TSource, TTarget>(NotifyCollectionChangedEventArgs e,
+        ObservableCollection<TTarget> target, Func<TSource, TTarget> project)
+    {
+        if (_syncingHistory) return;
+        _syncingHistory = true;
+        try
         {
-            CommandHistory.RemoveAt(CommandHistory.Count - 1);
+            switch (e.Action)
+            {
+                case NotifyCollectionChangedAction.Add:
+                    target.Insert(e.NewStartingIndex, project((TSource)e.NewItems![0]!));
+                    break;
+                case NotifyCollectionChangedAction.Remove:
+                    target.RemoveAt(e.OldStartingIndex);
+                    break;
+                case NotifyCollectionChangedAction.Replace:
+                    target[e.NewStartingIndex] = project((TSource)e.NewItems![0]!);
+                    break;
+                case NotifyCollectionChangedAction.Move:
+                    target.Move(e.OldStartingIndex, e.NewStartingIndex);
+                    break;
+                case NotifyCollectionChangedAction.Reset:
+                    target.Clear();
+                    break;
+            }
         }
+        finally { _syncingHistory = false; }
+    }
+
+    private void AddHistory(CommandEntry entry)
+    {
+        CommandHistoryEntries.Remove(entry);
+        while (CommandHistoryEntries.Count >= 100) CommandHistoryEntries.RemoveAt(CommandHistoryEntries.Count - 1);
+        CommandHistoryEntries.Insert(0, entry);
     }
 
     private void ClearCommandHistory()
     {
-        CommandHistory.Clear();
+        SelectedHistoryEntry = null;
+        CommandHistoryEntries.Clear();
         SetStatus("发送历史已清空");
     }
 
     private void RemoveCommandHistoryItem(object? parameter)
     {
-        if (parameter is not string command)
+        var entry = parameter switch
         {
-            return;
-        }
-
-        var index = CommandHistory.IndexOf(command);
-        if (index < 0)
-        {
-            return;
-        }
-
-        if (string.Equals(SelectedHistoryCommand, command, StringComparison.Ordinal))
-        {
-            SelectedHistoryCommand = null;
-        }
-
-        CommandHistory.RemoveAt(index);
-        SetStatus($"已删除历史命令：{command}");
+            CommandEntry typed => typed,
+            string text => new CommandEntry(CommandFormat.Text, text),
+            _ => null
+        };
+        if (entry is null || !CommandHistoryEntries.Contains(entry)) return;
+        if (SelectedHistoryEntry == entry) SelectedHistoryEntry = null;
+        CommandHistoryEntries.Remove(entry);
+        SetStatus($"已删除历史命令：{entry.DisplayText}");
     }
 
-    private void ApplySelectedHistoryCommand(string command)
+    private void ApplySelectedHistoryCommand(CommandEntry entry)
     {
         if (IsCommandGroupTabSelected && SelectedCommandGroup is not null)
         {
-            SelectedCommandGroup.NewCommand = command;
+            SelectedCommandGroup.NewCommandFormat = entry.Format;
+            SelectedCommandGroup.NewCommand = entry.Content;
             return;
         }
+        FillCommandEditor(entry);
+    }
 
-        CommandText = command;
+    private void FillCommandEditor(CommandEntry entry)
+    {
+        SelectedCommandFormat = entry.Format;
+        CommandText = entry.Content;
     }
 
     private void FillSingleCommandFromSelectedHistory()
     {
-        if (string.IsNullOrWhiteSpace(SelectedHistoryCommand))
-        {
-            return;
-        }
-
-        CommandText = SelectedHistoryCommand;
+        if (SelectedHistoryEntry is not { } entry) return;
+        FillCommandEditor(entry);
         SelectedCommandPanelTabIndex = 0;
         SetStatus("已填入单条命令编辑框");
     }
 
     private void AddSelectedHistoryCommandToGroup()
     {
-        if (SelectedCommandGroup is null || string.IsNullOrWhiteSpace(SelectedHistoryCommand))
-        {
-            return;
-        }
-
-        SelectedCommandGroup.NewCommand = SelectedHistoryCommand;
+        if (SelectedCommandGroup is null || SelectedHistoryEntry is not { } entry) return;
+        SelectedCommandGroup.NewCommandFormat = entry.Format;
+        SelectedCommandGroup.NewCommand = entry.Content;
         SelectedCommandPanelTabIndex = 1;
         SetStatus("已填入命令组编辑框，修改参数后点击“加入命令”");
     }
@@ -782,7 +857,8 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
         foreach (var source in configs)
         {
             var copy = new CommandGroupConfig { Id = Guid.NewGuid().ToString("N"), Name = UniqueGroupName(source.Name), ListIds = NewGroupListIds.ToList(),
-                Commands = source.Commands.ToList(), TargetIds = [], DelayMilliseconds = source.DelayMilliseconds,
+                Commands = source.Commands.ToList(), CommandEntries = source.CommandEntries?.ToList(),
+                TargetIds = [], DelayMilliseconds = source.DelayMilliseconds,
                 LoopIntervalMilliseconds = source.LoopIntervalMilliseconds, LoopCount = source.LoopCount, IsInfiniteLoop = source.IsInfiniteLoop,
                 LineEnding = source.LineEnding, InterpretEscapes = source.InterpretEscapes };
             var group = new CommandGroupEditorViewModel(copy); CommandGroups.Add(group); SyncCommandGroupTargets(group); SelectedCommandGroup = group;
@@ -831,13 +907,17 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
 
     private void AddCommandToGroup()
     {
-        if (SelectedCommandGroup is null || string.IsNullOrWhiteSpace(SelectedCommandGroup.NewCommand))
+        if (SelectedCommandGroup is not { } group) return;
+        var content = group.NewCommand.Trim();
+        if (string.IsNullOrEmpty(content)) { SetStatus("请输入命令"); return; }
+        if (group.NewCommandFormat == CommandFormat.Hex)
         {
-            return;
+            if (!HexCodec.TryParse(content, out var bytes, out var error)) { SetStatus(error); return; }
+            content = HexCodec.Format(bytes);
         }
 
-        SelectedCommandGroup.Commands.Add(SelectedCommandGroup.NewCommand.Trim());
-        SelectedCommandGroup.NewCommand = string.Empty;
+        group.AddCommandEntry(new(group.NewCommandFormat, content));
+        group.NewCommand = string.Empty;
     }
 
     private void AddSelectedAtCommandToGroup()
@@ -847,6 +927,7 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
             return;
         }
 
+        SelectedCommandGroup.NewCommandFormat = CommandFormat.Text;
         SelectedCommandGroup.NewCommand = SelectedAtCommand;
         SetStatus("已填入命令编辑框，修改参数后点击“加入命令”");
     }
@@ -858,7 +939,7 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
             return;
         }
 
-        CommandText = SelectedAtCommand;
+        FillCommandEditor(new(CommandFormat.Text, SelectedAtCommand));
         SelectedCommandPanelTabIndex = 0;
         SetStatus("已填入单条命令编辑框");
     }
@@ -878,22 +959,29 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
         index = -1;
         if (group is null) return false;
         // UI 传入行索引，避免相同内容的命令误操作第一条；兼容旧入口的字符串参数。
-        index = parameter is int row ? row : parameter is string command ? group.Commands.IndexOf(command) : -1;
+        index = parameter is int row ? row : parameter is CommandEntry entry ? group.CommandEntries.IndexOf(entry)
+            : parameter is string command ? group.CommandEntries.IndexOf(new(CommandFormat.Text, command)) : -1;
         return index >= 0 && index < group.Commands.Count;
     }
 
     private void EditCommandInGroup(object? parameter)
     {
         if (!TryGetGroupCommand(parameter, out var group, out var index)) return;
-        var original = group.Commands[index];
+        var original = group.CommandEntries[index];
         var edited = _editCommandInGroup(original);
         if (edited is null) return;
-        edited = edited.Trim();
-        if (edited.Length == 0) { SetStatus("命令不能为空，原命令已保留"); return; }
-        if (index >= group.Commands.Count || !string.Equals(original, group.Commands[index], StringComparison.Ordinal))
+        var content = edited.Content.Trim();
+        if (content.Length == 0) { SetStatus("命令不能为空，原命令已保留"); return; }
+        if (edited.Format == CommandFormat.Hex)
+        {
+            if (!HexCodec.TryParse(content, out var bytes, out var error)) { SetStatus(error); return; }
+            content = HexCodec.Format(bytes);
+        }
+        edited = edited with { Content = content };
+        if (index >= group.CommandEntries.Count || !ReferenceEquals(original, group.CommandEntries[index]))
         { SetStatus("命令列表已变化，请重新选择要编辑的命令"); return; }
-        if (string.Equals(original, edited, StringComparison.Ordinal)) return;
-        group.Commands[index] = edited;
+        if (original == edited) return;
+        group.ReplaceCommandEntry(index, edited);
         OnPropertyChanged(nameof(CommandGroups));
         SetStatus("已保存编辑后的命令");
     }
@@ -901,7 +989,15 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
     internal async Task CopyCommandFromGroupAsync(object? parameter)
     {
         if (_isCommandCopyInProgress || !TryGetGroupCommand(parameter, out var group, out var index)) return;
-        var text = group.Commands[index];
+        await CopyCommandContentAsync(group.CommandEntries[index].Content);
+    }
+
+    private Task CopySelectedHistoryAsync() => SelectedHistoryEntry is { } entry
+        ? CopyCommandContentAsync(entry.Content) : Task.CompletedTask;
+
+    private async Task CopyCommandContentAsync(string text)
+    {
+        if (_isCommandCopyInProgress) return;
         _isCommandCopyInProgress = true;
         CopyCommandFromGroupCommand.RaiseCanExecuteChanged();
         try
@@ -1422,6 +1518,8 @@ public sealed partial class CommandPanelViewModel : ObservableObject, IDisposabl
         DisposeCommandGroupLists();
         _singleCommandLoopCts?.Cancel();
         GroupScheduler.Dispose();
+        CommandHistory.CollectionChanged -= LegacyCommandHistoryChanged;
+        CommandHistoryEntries.CollectionChanged -= TypedCommandHistoryChanged;
         SerialWindows.CollectionChanged -= SerialWindows_CollectionChanged;
         foreach (var window in _observedSerialWindows)
         {
