@@ -1018,10 +1018,11 @@ public partial class MainWindow : Window
 
     private void ShowAvailableUpdate(UpdateReleaseInfo release)
     {
-        var canInstall = PortableUpdateCoordinator.CanInstallInPlace(
+        var restrictionReason = "此版本需手动更新，请打开发布页下载所用版本的安装文件；替换轻量版 EXE 时请保留原 data 目录。";
+        var canInstall = !release.RequiresManualInstall && PortableUpdateCoordinator.CanInstallInPlace(
             _updateService,
             AppContext.BaseDirectory,
-            out var restrictionReason);
+            out restrictionReason);
         var dialog = new UpdateWindow(
             _updateService,
             release,

@@ -92,26 +92,20 @@ Serial Log 是面向嵌入式开发与多设备联调的 Windows 多串口日志
 
 - 启动后静默检查 GitHub 最新正式 Release；检查失败不会打断串口和日志工作。
 - 可随时通过“帮助 → 检查更新”手动检查，并查看明确的检查结果。
-- 便携版支持下载进度、SHA-256 校验、自动替换、失败回滚和重启恢复。
-- MSIX 版本仅提示新版本并打开 Release 页面，不在应用内覆盖安装。
-- 发现新版本后始终由用户决定是否安装，不执行静默更新。
+- 轻量 EXE 和 MSIX 都保留在线检查及版本提示。点“打开发布页”后手动下载对应版本，不在应用内自动替换。
+- v0.4.2 等旧便携版只能识别旧版更新 ZIP。如果手动检查提示资源不完整，打开发布页下载轻量 EXE，手动迁移一次即可。
 
 ## 下载与启动
 
-推荐使用 Release 中的便携版 ZIP：
+推荐使用 Release 中的轻量单 EXE：
 
 1. 打开 [GitHub Releases](https://github.com/wangjingping-88/serial-log/releases)。
-2. 下载最新的 `SerialLog-v<版本号>-win-x64-portable.zip`。
-3. 解压到任意目录，例如 `D:\tools\SerialLog`。
-4. 双击 `SerialLog.App.exe`。
+2. 下载 `SerialLog-v<版本号>-win-x64-lite.exe`，放到可写目录，例如 `D:\tools\SerialLog`，无需解压。
+3. 双击 EXE；缺少运行时时，根据提示安装 [.NET 10 Desktop Runtime（x64）](https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0)。无需安装 SDK 或证书。
 
-便携版无需安装证书。MSIX 需要先信任随包提供的签名证书，普通调试电脑建议优先使用 ZIP。
+也可选择自包含的 MSIX，不需要另装 .NET，但可能需要先信任随该版本提供的签名证书。
 
-首次安装包含在线更新模块的版本仍需手动下载。此后便携版可通过“帮助 → 检查更新”完成升级；协作电脑建议使用相同版本。更新暂存文件保存在系统临时目录，并在目录切换时保留工具目录中的用户数据：
-
-```text
-%TEMP%\SerialLog\updates
-```
+更新轻量版时先退出程序，再在原目录替换旧 EXE，保留完整 `data`。迁移旧便携版时，建议将轻量 EXE 放到独立目录，把原 `data` 完整复制过去再启动。多机协作的电脑建议使用相同版本。
 
 ## 快速开始
 

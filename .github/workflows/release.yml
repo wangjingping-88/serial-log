@@ -6,7 +6,7 @@ on:
       version:
         description: 发布版本，例如 0.1.1
         required: true
-        default: 0.4.2
+        default: 0.4.3
       source_ref:
         description: 可选，检出指定标签或提交进行验证和打包
         required: false
@@ -34,10 +34,12 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.ref }}
 
-      - name: 安装 .NET 8
+      - name: 安装 .NET 8 和 .NET 10
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
       - name: 计算版本号
         id: version
@@ -45,10 +47,15 @@ jobs:
         env:
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
           SOURCE_REF: ${{ inputs.source_ref }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
         run: |
-          $version = "${{ github.event.inputs.version }}"
+          $version = $env:REQUESTED_VERSION
           if (-not $version) {
-            $version = "${{ github.ref_name }}".TrimStart("v")
+            $version = $env:RELEASE_REF_NAME.TrimStart("v")
+          }
+          if ($version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') {
+            throw '发布版本必须为三段数字，例如 0.4.3。'
           }
           if ($env:PUBLISH_RELEASE -eq 'true' -and $env:SOURCE_REF -ne "v$version") {
             throw '手动发布必须检出与版本号一致的现有标签。'
@@ -78,26 +85,26 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: 发布 win-x64 便携版
+      - name: 生成 MSIX 使用的自包含应用
         run: >
           dotnet publish src\SerialLog.App\SerialLog.App.csproj
           --configuration Release
           --runtime win-x64
           --self-contained true
-          --output artifacts\publish
+          --output artifacts\publish-msix
           -p:Version=${{ steps.version.outputs.version }}
           -p:AssemblyVersion=${{ steps.version.outputs.assemblyVersion }}
           -p:FileVersion=${{ steps.version.outputs.assemblyVersion }}
           -p:InformationalVersion=${{ steps.version.outputs.version }}
 
-      - name: 发布单文件更新助手
+      - name: 发布 .NET 10 轻量单 EXE
         run: >
-          dotnet publish src\SerialLog.Updater\SerialLog.Updater.csproj
+          dotnet publish src\SerialLog.App\SerialLog.App.csproj
           --configuration Release
           --runtime win-x64
-          --self-contained true
-          --output artifacts\updater
-          -p:PublishSingleFile=true
+          --self-contained false
+          --output artifacts\publish-lite
+          -p:SerialLogLightweight=true
           -p:DebugType=None
           -p:DebugSymbols=false
           -p:Version=${{ steps.version.outputs.version }}
@@ -105,15 +112,13 @@ jobs:
           -p:FileVersion=${{ steps.version.outputs.assemblyVersion }}
           -p:InformationalVersion=${{ steps.version.outputs.version }}
 
-      - name: 打包 ZIP
+      - name: 核验并准备轻量发布文件
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path artifacts\release -Force | Out-Null
-          Copy-Item artifacts\updater\SerialLog.Updater.exe artifacts\publish\SerialLog.Updater.exe -Force
-          $zip = "artifacts\release\SerialLog-v${{ steps.version.outputs.version }}-win-x64-portable.zip"
-          Compress-Archive -Path artifacts\publish\* -DestinationPath $zip -Force
-          (Get-FileHash -Algorithm SHA256 $zip).Hash | Set-Content "$zip.sha256.txt"
-          Remove-Item artifacts\publish\SerialLog.Updater.exe -Force
+          .\scripts\package-lite.ps1 `
+            -PublishDir artifacts\publish-lite `
+            -OutputDir artifacts\release `
+            -Version '${{ steps.version.outputs.version }}'
 
       - name: 准备签名证书
         shell: pwsh
@@ -161,7 +166,7 @@ jobs:
         shell: pwsh
         run: |
           .\scripts\package-msix.ps1 `
-            -PublishDir artifacts\publish `
+            -PublishDir artifacts\publish-msix `
             -OutputPath "artifacts\release\SerialLog-v${{ steps.version.outputs.version }}-win-x64.msix" `
             -Version "${{ steps.version.outputs.assemblyVersion }}" `
             -SignCertificatePath $env:SIGN_CERT_PATH `
@@ -171,25 +176,18 @@ jobs:
         shell: pwsh
         run: |
           $version = '${{ steps.version.outputs.version }}'
-          $zipPath = "artifacts/release/SerialLog-v$version-win-x64-portable.zip"
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash
-          if ($hash -ne (Get-Content "$zipPath.sha256.txt" -Raw).Trim()) { throw 'ZIP 校验值不匹配。' }
-          $zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zipPath))
-          try {
-            $entries = @($zip.Entries.FullName)
-            foreach ($required in @('SerialLog.App.exe', 'SerialLog.App.dll', 'SerialLog.Updater.exe')) {
-              if ($entries -notcontains $required) { throw "发布包缺少 $required" }
-            }
-            if ($entries -match '(^|[/\\])(data|workspace.json)([/\\]|$)' -or $entries -match '\.log$') {
-              throw '发布包混入用户配置或日志。'
-            }
-          } finally { $zip.Dispose() }
-          $info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path 'artifacts/publish/SerialLog.App.dll'))
-          if ($info.FileVersion -ne "$version.0") { throw "文件版本不匹配：$($info.FileVersion)" }
-          foreach ($suffix in @('msix', 'cer')) {
-            if (-not (Test-Path "artifacts/release/SerialLog-v$version-win-x64.$suffix")) { throw "缺少 $suffix 资产" }
+          $baseName = "SerialLog-v$version-win-x64"
+          $expected = @("$baseName-lite.exe", "$baseName-lite.exe.sha256.txt", "$baseName.msix", "$baseName.cer")
+          $actual = @(Get-ChildItem -LiteralPath artifacts/release -Force)
+          if (($actual | Where-Object { $_.PSIsContainer -or $_.Length -le 0 }) -or (Compare-Object $expected @($actual.Name))) {
+            throw '发布目录必须且仅能包含轻量 EXE、校验文件、MSIX 和证书。'
           }
-          Write-Output "版本=$($info.FileVersion)；SHA256=$hash；更新助手、用户数据隔离及安装包资产核验通过。"
+          $exe = "artifacts/release/$baseName-lite.exe"
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          if ($hash -ne (Get-Content -LiteralPath "$exe.sha256.txt" -Raw).Trim()) { throw '轻量 EXE 的 SHA-256 不匹配。' }
+          $info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path 'artifacts/publish-msix/SerialLog.App.dll').Path)
+          if ($info.FileVersion -ne "$version.0") { throw "MSIX 应用版本不匹配：$($info.FileVersion)" }
+          Write-Output "版本=$($info.FileVersion)；轻量 EXE SHA256=$hash；资源核验通过。"
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
@@ -203,4 +201,5 @@ jobs:
         with:
           tag_name: v${{ steps.version.outputs.version }}
           files: artifacts/release/*
+          fail_on_unmatched_files: true
           body_path: .github/release-notes.md

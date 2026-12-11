@@ -92,20 +92,10 @@ public sealed class UpdateService : IUpdateService, IDisposable
                     return UpdateCheckResult.NoUpdate();
                 }
 
-                var normalizedVersion = latestVersion.ToString();
-                var packageName = $"SerialLog-v{normalizedVersion}-win-x64-portable.zip";
-                var checksumName = $"{packageName}.sha256.txt";
-                var package = latest.Assets.FirstOrDefault(asset =>
-                    string.Equals(asset.Name, packageName, StringComparison.Ordinal));
-                var checksum = latest.Assets.FirstOrDefault(asset =>
-                    string.Equals(asset.Name, checksumName, StringComparison.Ordinal));
-
-                if (package is null || checksum is null ||
-                    !Uri.TryCreate(package.BrowserDownloadUrl, UriKind.Absolute, out var packageUri) ||
-                    !Uri.TryCreate(checksum.BrowserDownloadUrl, UriKind.Absolute, out var checksumUri) ||
-                    !Uri.TryCreate(latest.HtmlUrl, UriKind.Absolute, out var releasePageUri) ||
-                    !HasValidSha256Digest(package.Digest) ||
-                    !HasValidSha256Digest(checksum.Digest))
+                var liteAssets = FindUpdateAssets(latest, $"SerialLog-v{latestVersion}-win-x64-lite.exe");
+                var assets = liteAssets ?? FindUpdateAssets(latest, GetPortablePackageName(latestVersion));
+                if (assets is not { } pair ||
+                    !Uri.TryCreate(latest.HtmlUrl, UriKind.Absolute, out var releasePageUri))
                 {
                     return RecordFailure(state, now, "新版本发布资源不完整，请打开 GitHub Release 手动下载。");
                 }
@@ -117,8 +107,11 @@ public sealed class UpdateService : IUpdateService, IDisposable
                     latest.Body ?? "本次发布未提供更新说明。",
                     latest.PublishedAt,
                     releasePageUri,
-                    new UpdateAsset(package.Name, packageUri, package.Size, package.Digest),
-                    new UpdateAsset(checksum.Name, checksumUri, checksum.Size, checksum.Digest)));
+                    pair.Package,
+                    pair.Checksum)
+                {
+                    RequiresManualInstall = liteAssets.HasValue
+                });
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -192,6 +185,15 @@ public sealed class UpdateService : IUpdateService, IDisposable
         IProgress<UpdateDownloadProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        // 单文件资产用于通知，不得交给既有的 ZIP 目录替换流程。
+        var expectedPackageName = GetPortablePackageName(release.Version);
+        if (release.RequiresManualInstall ||
+            !string.Equals(release.PackageAsset.Name, expectedPackageName, StringComparison.Ordinal) ||
+            !string.Equals(release.ChecksumAsset.Name, $"{expectedPackageName}.sha256.txt", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("此更新不支持自动安装，请打开 GitHub Release 手动下载。");
+        }
+
         if (!CanInstallInPlace(installDirectory, out var reason))
         {
             throw new InvalidOperationException(reason);
@@ -451,6 +453,31 @@ public sealed class UpdateService : IUpdateService, IDisposable
         request.Headers.UserAgent.ParseAdd("SerialLog-Updater/1.0");
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
         return request;
+    }
+
+    private static string GetPortablePackageName(ReleaseVersion version) =>
+        $"SerialLog-v{version}-win-x64-portable.zip";
+
+    private static (UpdateAsset Package, UpdateAsset Checksum)? FindUpdateAssets(
+        GitHubRelease release,
+        string packageName)
+    {
+        UpdateAsset? FindAsset(string name)
+        {
+            var asset = release.Assets.FirstOrDefault(candidate =>
+                string.Equals(candidate.Name, name, StringComparison.Ordinal));
+            if (asset is null || asset.Size <= 0 || !HasValidSha256Digest(asset.Digest) ||
+                !Uri.TryCreate(asset.BrowserDownloadUrl, UriKind.Absolute, out var uri))
+            {
+                return null;
+            }
+
+            return new UpdateAsset(asset.Name, uri, asset.Size, asset.Digest);
+        }
+
+        var package = FindAsset(packageName);
+        var checksum = FindAsset($"{packageName}.sha256.txt");
+        return package is not null && checksum is not null ? (package, checksum) : null;
     }
 
     private static bool HasValidSha256Digest(string? digest)

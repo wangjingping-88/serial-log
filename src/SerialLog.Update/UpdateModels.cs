@@ -21,7 +21,10 @@ public sealed record UpdateReleaseInfo(
     DateTimeOffset? PublishedAt,
     Uri ReleasePageUri,
     UpdateAsset PackageAsset,
-    UpdateAsset ChecksumAsset);
+    UpdateAsset ChecksumAsset)
+{
+    public bool RequiresManualInstall { get; init; }
+}
 
 public sealed record UpdateCheckResult(
     UpdateCheckStatus Status,

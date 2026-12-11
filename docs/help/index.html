@@ -196,7 +196,7 @@
       <section id="start">
         <h2>快速开始</h2>
         <ol class="steps">
-          <li>启动 <code>SerialLog.App.exe</code>。</li>
+          <li>从 <a href="https://github.com/wangjingping-88/serial-log/releases">发布页</a>下载轻量 EXE 并双击。缺少运行时请安装 <a href="https://dotnet.microsoft.com/zh-cn/download/dotnet/10.0">.NET 10 Desktop Runtime（x64）</a>。</li>
           <li>在串口窗口选择端口和波特率，点击“连接”。</li>
           <li>需要同时连接多个端口时，使用标题栏“连接全部”；再次执行会断开所有已连接窗口。</li>
           <li>日志默认写入标题栏“日志”菜单中设置的目录。</li>
@@ -299,15 +299,11 @@
         <p>Serial Log 通过 GitHub Releases 检查最新正式版本，不安装预发布版本，也不支持应用内降级。</p>
         <ul>
           <li>应用启动约 3 秒后静默检查；没有更新或检查失败时不弹窗。</li>
-          <li>成功检查后 24 小时内不重复自动检查；网络失败后约 2 小时可重试。</li>
-          <li>“帮助 → 检查更新”始终立即检查，并明确显示无更新、网络异常或 Release 配置错误。</li>
-          <li>发现新版本后显示版本号和更新说明，只有用户确认后才会下载。</li>
-          <li>便携版下载完成后验证文件大小和 SHA-256，再保存工作区、正常关闭、替换并重启。</li>
-          <li>新版未能正常启动时，独立更新助手会恢复旧版并重新启动。</li>
-          <li>MSIX、只读目录或不符合便携版结构的环境只提示更新并打开 Release 页面。</li>
+          <li>“帮助 → 检查更新”可随时手动检查，发现新版会显示版本号和更新说明。</li>
+          <li>轻量 EXE 和 MSIX 可从提示打开发布页下载，不在应用内自动替换。</li>
+          <li>更新轻量版时请先退出，再在原目录替换 EXE，并保留完整 <code>data</code>。</li>
         </ul>
-        <div class="notice warning">首次包含更新模块的版本仍需手动安装。此后便携版才能在应用内升级；参与多机协作的电脑建议同步版本。</div>
-        <p>更新不会修改日志和工作区数据。诊断信息保存在 <code>D:\serial-log-data\updates\update-check.log</code> 和 <code>updater.log</code>。</p>
+        <div class="notice warning">v0.4.2 等旧便携版只认旧 ZIP。若检查提示资源不完整，请打开发布页手动下载轻量版，另建目录并复制原 <code>data</code> 后启动；多机协作电脑建议同步版本。</div>
       </section>
 
       <section id="shortcuts">

@@ -20,8 +20,72 @@ public sealed class UpdateServiceTests
         var result = await service.CheckForUpdatesAsync("v0.2.0", force: true);
 
         Assert.Equal(UpdateCheckStatus.UpdateAvailable, result.Status);
-        Assert.Equal(new ReleaseVersion(0, 3, 0), result.Release?.Version);
-        Assert.Equal("SerialLog-v0.3.0-win-x64-portable.zip", result.Release?.PackageAsset.Name);
+        var release = Assert.IsType<UpdateReleaseInfo>(result.Release);
+        Assert.Equal(new ReleaseVersion(0, 3, 0), release.Version);
+        Assert.Equal("SerialLog-v0.3.0-win-x64-portable.zip", release.PackageAsset.Name);
+        Assert.False(release.RequiresManualInstall);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CheckForUpdatesAsync_OffersLightweightReleaseForManualInstallation(bool includePortableZip)
+    {
+        using var temp = new TemporaryDirectory();
+        using var handler = new StubHttpMessageHandler(CreateReleaseResponse(
+            "v0.4.3", includeAssets: includePortableZip, includeLightweight: true));
+        using var client = new HttpClient(handler);
+        using var service = new UpdateService(temp.Path, temp.Path, client);
+
+        var result = await service.CheckForUpdatesAsync("v0.4.2", force: true);
+
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, result.Status);
+        var release = Assert.IsType<UpdateReleaseInfo>(result.Release);
+        Assert.Equal(new ReleaseVersion(0, 4, 3), release.Version);
+        Assert.True(release.RequiresManualInstall);
+        Assert.Equal("SerialLog-v0.4.3-win-x64-lite.exe", release.PackageAsset.Name);
+        Assert.Equal("SerialLog-v0.4.3-win-x64-lite.exe.sha256.txt", release.ChecksumAsset.Name);
+        Assert.Equal("https://example.test/release", release.ReleasePageUri.AbsoluteUri);
+        Assert.NotNull(new UpdateStateStore(Path.Combine(temp.Path, "update-state.json")).Load().LastSuccessfulCheckUtc);
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task CheckForUpdatesAsync_RejectsLightweightReleaseWithoutValidChecksum(
+        bool includeChecksum, bool validChecksum)
+    {
+        using var temp = new TemporaryDirectory();
+        using var handler = new StubHttpMessageHandler(CreateReleaseResponse(
+            "v0.4.3", includeAssets: false, includeLightweight: true,
+            includeLightweightChecksum: includeChecksum, validLightweightChecksum: validChecksum));
+        using var client = new HttpClient(handler);
+        using var service = new UpdateService(temp.Path, temp.Path, client);
+
+        var result = await service.CheckForUpdatesAsync("v0.4.2", force: true);
+
+        Assert.Equal(UpdateCheckStatus.Failed, result.Status);
+        Assert.Null(result.Release);
+        var state = new UpdateStateStore(Path.Combine(temp.Path, "update-state.json")).Load();
+        Assert.NotNull(state.LastFailedCheckUtc);
+        Assert.Null(state.LastSuccessfulCheckUtc);
+    }
+
+    [Fact]
+    public async Task CheckForUpdatesAsync_UsesValidPortableZipWhenLightweightPairIsInvalid()
+    {
+        using var temp = new TemporaryDirectory();
+        using var handler = new StubHttpMessageHandler(CreateReleaseResponse(
+            "v0.4.3", includeAssets: true, includeLightweight: true, validLightweightChecksum: false));
+        using var client = new HttpClient(handler);
+        using var service = new UpdateService(temp.Path, temp.Path, client);
+
+        var result = await service.CheckForUpdatesAsync("v0.4.2", force: true);
+
+        Assert.Equal(UpdateCheckStatus.UpdateAvailable, result.Status);
+        var release = Assert.IsType<UpdateReleaseInfo>(result.Release);
+        Assert.False(release.RequiresManualInstall);
+        Assert.Equal("SerialLog-v0.4.3-win-x64-portable.zip", release.PackageAsset.Name);
     }
 
     [Fact]
@@ -264,6 +328,35 @@ public sealed class UpdateServiceTests
         Assert.Equal(prepared.JobFilePath, state.PendingUpdate?.JobFilePath);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DownloadAndPrepareAsync_RejectsLightweightExeBeforeAnyDownload(bool manualInstall)
+    {
+        using var temp = new TemporaryDirectory();
+        var install = Path.Combine(temp.Path, "SerialLog");
+        var updateRoot = Path.Combine(temp.Path, "updates");
+        Directory.CreateDirectory(install);
+        var existingApp = Path.Combine(install, UpdatePaths.ApplicationFileName);
+        File.WriteAllText(existingApp, "old");
+        File.WriteAllText(Path.Combine(install, UpdatePaths.UpdaterFileName), "updater-runtime");
+        using var handler = new StubHttpMessageHandler(CreateReleaseResponse(
+            "v0.4.3", includeAssets: false, includeLightweight: true));
+        using var client = new HttpClient(handler);
+        using var service = new UpdateService(updateRoot, install, client);
+        Assert.True(service.CanInstallInPlace(install, out var reason), reason);
+        var result = await service.CheckForUpdatesAsync("v0.4.2", force: true);
+        var release = Assert.IsType<UpdateReleaseInfo>(result.Release) with { RequiresManualInstall = manualInstall };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.DownloadAndPrepareAsync(release, install, 123));
+
+        Assert.Equal(1, handler.RequestCount);
+        Assert.False(Directory.Exists(Path.Combine(updateRoot, "downloads")));
+        Assert.Null(new UpdateStateStore(Path.Combine(updateRoot, "update-state.json")).Load().PendingUpdate);
+        Assert.Equal("old", File.ReadAllText(existingApp));
+    }
+
     [Fact]
     public async Task DownloadAndPrepareAsync_DeletesPackageWhenShaFileDoesNotMatch()
     {
@@ -307,29 +400,32 @@ public sealed class UpdateServiceTests
         Assert.Equal(UpdateCheckStatus.Failed, result.Status);
     }
 
-    private static HttpResponseMessage CreateReleaseResponse(string tag, bool includeAssets)
+    private static HttpResponseMessage CreateReleaseResponse(
+        string tag,
+        bool includeAssets,
+        bool includeLightweight = false,
+        bool includeLightweightChecksum = true,
+        bool validLightweightChecksum = true)
     {
         var version = tag.TrimStart('v');
-        var packageName = $"SerialLog-v{version}-win-x64-portable.zip";
-        var assets = includeAssets
-            ? new object[]
+        var assets = new List<object>();
+        if (includeAssets)
+        {
+            var packageName = $"SerialLog-v{version}-win-x64-portable.zip";
+            assets.Add(CreateAsset(packageName, 1234, $"sha256:{new string('A', 64)}"));
+            assets.Add(CreateAsset($"{packageName}.sha256.txt", 80, $"sha256:{new string('B', 64)}"));
+        }
+
+        if (includeLightweight)
+        {
+            var packageName = $"SerialLog-v{version}-win-x64-lite.exe";
+            assets.Add(CreateAsset(packageName, 567, $"sha256:{new string('C', 64)}"));
+            if (includeLightweightChecksum)
             {
-                new
-                {
-                    name = packageName,
-                    browser_download_url = $"https://example.test/{packageName}",
-                    size = 1234,
-                    digest = new string('A', 64).Insert(0, "sha256:")
-                },
-                new
-                {
-                    name = $"{packageName}.sha256.txt",
-                    browser_download_url = $"https://example.test/{packageName}.sha256.txt",
-                    size = 80,
-                    digest = new string('B', 64).Insert(0, "sha256:")
-                }
+                assets.Add(CreateAsset($"{packageName}.sha256.txt", 80,
+                    validLightweightChecksum ? $"sha256:{new string('D', 64)}" : "sha256:invalid"));
             }
-            : [];
+        }
         var json = JsonSerializer.Serialize(new
         {
             tag_name = tag,
@@ -345,6 +441,14 @@ public sealed class UpdateServiceTests
             Content = new StringContent(json, Encoding.UTF8, "application/json")
         };
     }
+
+    private static object CreateAsset(string name, long size, string digest) => new
+    {
+        name,
+        browser_download_url = $"https://example.test/{name}",
+        size,
+        digest
+    };
 
     private static UpdateReleaseInfo CreateDownloadRelease(
         byte[] package,
